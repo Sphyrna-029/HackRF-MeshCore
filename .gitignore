@@ -1,0 +1,8 @@
+# host test binaries (simtest/build.sh)
+simtest/harness
+simtest/tx_test
+simtest/advert_test
+simtest/crypto_test
+simtest/relay_test
+__pycache__/
+*.pyc

@@ -1,0 +1,3526 @@
+diff --git a/firmware/application/CMakeLists.txt b/firmware/application/CMakeLists.txt
+index 4b7d003..5e4be7d 100644
+--- a/firmware/application/CMakeLists.txt
++++ b/firmware/application/CMakeLists.txt
+@@ -219,6 +219,8 @@ set(CPPSRC
+ 	event_m0.cpp
+ 	file_reader.cpp
+ 	file.cpp
++	mesh_crypto.cpp
++	meshcore.cpp
+ 	file_path.cpp
+ 	freqman_db.cpp
+ 	freqman.cpp
+diff --git a/firmware/application/external/external.cmake b/firmware/application/external/external.cmake
+index b48dbe9..1718b17 100644
+--- a/firmware/application/external/external.cmake
++++ b/firmware/application/external/external.cmake
+@@ -445,7 +445,6 @@ set(EXTCPPSRC
+ 	#lora_rx
+ 	external/lora_rx/main.cpp
+ 	external/lora_rx/ui_lora_rx.cpp
+-	external/lora_rx/meshcore.cpp
+ )
+ 
+ set(EXTAPPLIST
+diff --git a/firmware/application/external/lora_rx/main.cpp b/firmware/application/external/lora_rx/main.cpp
+index 1e63053..7ca6e5b 100644
+--- a/firmware/application/external/lora_rx/main.cpp
++++ b/firmware/application/external/lora_rx/main.cpp
+@@ -1,5 +1,5 @@
+ /*
+- * LoRa RX - MeshCore receiver
++ * MeshCore - group channel chat over LoRa
+  *
+  * This file is part of PortaPack.
+  *
+@@ -28,7 +28,7 @@ __attribute__((section(".external_app.app_lora_rx.application_information"), use
+     /*.header_version = */ CURRENT_HEADER_VERSION,
+     /*.app_version = */ VERSION_MD5,
+ 
+-    /*.app_name = */ "MeshCore RX",
++    /*.app_name = */ "MeshCore",
+     /*.bitmap_data = */ {
+         // three linked nodes
+         0x00,
+@@ -65,7 +65,7 @@ __attribute__((section(".external_app.app_lora_rx.application_information"), use
+         0x00,
+     },
+     /*.icon_color = */ ui::Color::green().v,
+-    /*.menu_location = */ app_location_t::RX,
++    /*.menu_location = */ app_location_t::TRX,
+     /*.desired_menu_position = */ -1,
+ 
+     /*.m4_app_tag = portapack::spi_flash::image_tag_lora_rx */ {'P', 'L', 'R', 'A'},
+diff --git a/firmware/application/external/lora_rx/meshcore.cpp b/firmware/application/external/lora_rx/meshcore.cpp
+deleted file mode 100644
+index 49019e0..0000000
+--- a/firmware/application/external/lora_rx/meshcore.cpp
++++ /dev/null
+@@ -1,299 +0,0 @@
+-/*
+- * LoRa RX - MeshCore packet parsing and group channel decryption.
+- *
+- * Packet: header (route 2 bits, type 4 bits, version 2 bits), [4 transport bytes],
+- * path length (hops 6 bits, hash size-1 2 bits), path, payload.
+- * Group text (type 5): channel hash (1), MAC (2: HMAC-SHA256(key || 16 zero bytes, ciphertext)),
+- * ciphertext (AES-128-ECB): timestamp (4, LE), flags (1), "name: text".
+- *
+- * This file is part of PortaPack.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2, or (at your option)
+- * any later version.
+- */
+-
+-// Keep everything inside this app's namespace (no constprop clones in the firmware image).
+-#pragma GCC optimize("no-ipa-cp")
+-
+-#include "meshcore.hpp"
+-
+-#include <cstring>
+-
+-namespace ui::external_app::lora_rx {
+-
+-// ---------------------------------------------------------------- SHA-256
+-namespace {
+-
+-const uint32_t K[64] = {
+-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+-
+-// namespace-scope tables (named sections, linked into the app image, not the firmware)
+-const uint32_t IV[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+-
+-inline uint32_t ror(uint32_t x, int n) {
+-    return (x >> n) | (x << (32 - n));
+-}
+-
+-struct Sha {
+-    uint32_t h[8];
+-    uint8_t blk[64];
+-    uint32_t n{0};
+-    uint64_t total{0};
+-
+-    Sha() { memcpy(h, IV, sizeof(h)); }
+-    void block() {
+-        uint32_t w[64];
+-        for (int i = 0; i < 16; i++) w[i] = (uint32_t)blk[4 * i] << 24 | blk[4 * i + 1] << 16 | blk[4 * i + 2] << 8 | blk[4 * i + 3];
+-        for (int i = 16; i < 64; i++) {
+-            uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+-            uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+-        }
+-        uint32_t a[8];
+-        memcpy(a, h, sizeof(a));
+-        for (int i = 0; i < 64; i++) {
+-            uint32_t t1 = a[7] + (ror(a[4], 6) ^ ror(a[4], 11) ^ ror(a[4], 25)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) + K[i] + w[i];
+-            uint32_t t2 = (ror(a[0], 2) ^ ror(a[0], 13) ^ ror(a[0], 22)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
+-            for (int j = 7; j > 0; j--) a[j] = a[j - 1];
+-            a[4] += t1;
+-            a[0] = t1 + t2;
+-        }
+-        for (int i = 0; i < 8; i++) h[i] += a[i];
+-    }
+-    void update(const uint8_t* d, size_t len) {
+-        for (size_t i = 0; i < len; i++) {
+-            blk[n++] = d[i];
+-            total++;
+-            if (n == 64) {
+-                block();
+-                n = 0;
+-            }
+-        }
+-    }
+-    void final(uint8_t out[32]) {
+-        uint64_t bits = total * 8;
+-        uint8_t pad = 0x80;
+-        update(&pad, 1);
+-        pad = 0;
+-        while (n != 56) update(&pad, 1);
+-        for (int i = 7; i >= 0; i--) {
+-            uint8_t b = bits >> (8 * i);
+-            update(&b, 1);
+-        }
+-        for (int i = 0; i < 8; i++)
+-            for (int j = 0; j < 4; j++) out[4 * i + j] = h[i] >> (24 - 8 * j);
+-    }
+-};
+-
+-// ---------------------------------------------------------------- AES-128 (decryption only)
+-uint8_t sbox[256], inv_sbox[256];
+-bool sbox_ready = false;
+-
+-inline uint8_t xt(uint8_t x) {
+-    return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
+-}
+-
+-uint8_t gmul(uint8_t a, uint8_t b) {
+-    uint8_t p = 0;
+-    while (b) {
+-        if (b & 1) p ^= a;
+-        a = xt(a);
+-        b >>= 1;
+-    }
+-    return p;
+-}
+-
+-void make_sbox() {
+-    // multiplicative inverse in GF(2^8) then affine transform
+-    for (int i = 0; i < 256; i++) {
+-        uint8_t inv = 0;
+-        if (i)
+-            for (int j = 1; j < 256; j++)
+-                if (gmul(i, j) == 1) {
+-                    inv = j;
+-                    break;
+-                }
+-        uint8_t s = inv;
+-        for (int k = 1; k < 5; k++) s ^= (uint8_t)((inv << k) | (inv >> (8 - k)));
+-        s ^= 0x63;
+-        sbox[i] = s;
+-        inv_sbox[s] = i;
+-    }
+-    sbox_ready = true;
+-}
+-
+-void aes128_decrypt_ecb(const uint8_t key[16], uint8_t* data, size_t len) {
+-    if (!sbox_ready) make_sbox();
+-    uint8_t rk[176];
+-    memcpy(rk, key, 16);
+-    uint8_t rcon = 1;
+-    for (int i = 16; i < 176; i += 4) {
+-        uint8_t t[4] = {rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1]};
+-        if (i % 16 == 0) {
+-            uint8_t u = t[0];
+-            t[0] = sbox[t[1]] ^ rcon;
+-            t[1] = sbox[t[2]];
+-            t[2] = sbox[t[3]];
+-            t[3] = sbox[u];
+-            rcon = xt(rcon);
+-        }
+-        for (int j = 0; j < 4; j++) rk[i + j] = rk[i - 16 + j] ^ t[j];
+-    }
+-    for (size_t off = 0; off + 16 <= len; off += 16) {
+-        uint8_t* s = data + off;
+-        for (int j = 0; j < 16; j++) s[j] ^= rk[160 + j];
+-        for (int r = 9; r >= 0; r--) {
+-            // InvShiftRows (column-major state)
+-            uint8_t t[16];
+-            for (int c = 0; c < 4; c++)
+-                for (int row = 0; row < 4; row++) t[4 * ((c + row) % 4) + row] = s[4 * c + row];
+-            for (int j = 0; j < 16; j++) s[j] = inv_sbox[t[j]] ^ rk[16 * r + j];
+-            if (r == 0) break;
+-            for (int c = 0; c < 4; c++) {
+-                uint8_t* m = s + 4 * c;
+-                uint8_t a0 = m[0], a1 = m[1], a2 = m[2], a3 = m[3];
+-                m[0] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
+-                m[1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
+-                m[2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
+-                m[3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
+-            }
+-        }
+-    }
+-}
+-
+-bool mac_ok(const uint8_t key[16], const uint8_t* ct, size_t len, const uint8_t* mac) {
+-    // HMAC-SHA256 with the 32-byte secret key || 16 zero bytes. One pad buffer and one SHA
+-    // context at a time: this runs on the small M0 stack.
+-    uint8_t pad[64], digest[32];
+-    for (int i = 0; i < 64; i++) pad[i] = (i < 16 ? key[i] : 0) ^ 0x36;
+-    {
+-        Sha a;
+-        a.update(pad, 64);
+-        a.update(ct, len);
+-        a.final(digest);
+-    }
+-    for (int i = 0; i < 64; i++) pad[i] = (i < 16 ? key[i] : 0) ^ 0x5c;
+-    {
+-        Sha b;
+-        b.update(pad, 64);
+-        b.update(digest, 32);
+-        b.final(digest);
+-    }
+-    return digest[0] == mac[0] && digest[1] == mac[1];
+-}
+-
+-// Appends UTF-8 text as ASCII (accents dropped, other characters skipped)
+-void ascii(const uint8_t* s, int len, char* out, int size) {
+-    int o = 0;
+-    for (int i = 0; i < len && s[i] && o < size - 1; i++) {
+-        uint8_t c = s[i];
+-        if (c < 0x80) {
+-            if (c >= 32) out[o++] = c;
+-        } else if (c == 0xC3 && i + 1 < len) {
+-            static const char map[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+-            uint8_t d = s[++i];
+-            if (d >= 0x80 && d < 0xC0) out[o++] = map[d - 0x80];
+-        } else if (c >= 0xC0) {
+-            // skip the continuation bytes of other characters (emoji...)
+-            while (i + 1 < len && (s[i + 1] & 0xC0) == 0x80) i++;
+-        }
+-    }
+-    while (o > 0 && out[o - 1] == ' ') o--;
+-    out[o] = 0;
+-}
+-
+-void put(char* out, int size, const char* a, const char* b = "", const char* c = "") {
+-    int o = 0;
+-    const char* parts[3] = {a, b, c};
+-    for (int k = 0; k < 3; k++)
+-        for (const char* p = parts[k]; *p && o < size - 1;) out[o++] = *p++;
+-    out[o] = 0;
+-}
+-
+-// explicit table (a switch would become an anonymous CSWTCH table linked into the firmware)
+-const char type_names[11][16] = {"request", "response", "direct msg", "ack", "advert",
+-                                 "group msg", "group data", "anon request", "path", "trace", "other"};
+-
+-const char* type_name(int t) {
+-    return type_names[t >= 0 && t < 10 ? t : 10];
+-}
+-
+-}  // namespace
+-
+-void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+-    Sha s;
+-    s.update(data, len);
+-    s.final(out);
+-}
+-
+-void channel_set_key(Channel& ch) {
+-    uint8_t h[32];
+-    sha256(ch.key, 16, h);
+-    ch.hash = h[0];
+-}
+-
+-void channel_from_name(const char* name, Channel& ch) {
+-    uint8_t h[32];
+-    sha256((const uint8_t*)name, strlen(name), h);
+-    memcpy(ch.key, h, 16);
+-    put(ch.name, sizeof(ch.name), name);
+-    channel_set_key(ch);
+-}
+-
+-bool meshcore_decode(const uint8_t* pkt, int len, const Channel* chans, int nchans, char* line1, int size1, char* line2, int size2) {
+-    line2[0] = 0;
+-    if (len < 2) {
+-        put(line1, size1, "too short");
+-        return false;
+-    }
+-    int route = pkt[0] & 3, type = (pkt[0] >> 2) & 15;
+-    int i = 1 + ((route == 0 || route == 3) ? 4 : 0);
+-    if (i >= len) {
+-        put(line1, size1, "truncated");
+-        return false;
+-    }
+-    int hops = pkt[i] & 63, hsize = (pkt[i] >> 6) + 1;
+-    i += 1 + hops * hsize;
+-    const uint8_t* p = pkt + i;
+-    int plen = len - i;
+-    char hop_txt[] = "0 hop(s)";
+-    hop_txt[0] = (char)('0' + (hops > 9 ? 9 : hops));
+-    put(line1, size1, type_name(type), ", ", hop_txt);
+-    if (plen < 0) return false;
+-
+-    if (type == 5 && plen >= 3 + 16 && (plen - 3) % 16 == 0) {
+-        for (int c = 0; c < nchans; c++) {
+-            const Channel& ch = chans[c];
+-            if (ch.hash != p[0] || !mac_ok(ch.key, p + 3, plen - 3, p + 1)) continue;
+-            uint8_t pt[192];
+-            int n = plen - 3 > (int)sizeof(pt) ? (int)sizeof(pt) : plen - 3;
+-            memcpy(pt, p + 3, n);
+-            aes128_decrypt_ecb(ch.key, pt, n);
+-            put(line1, size1, ch.name, ", ", hop_txt);
+-            ascii(pt + 5, n - 5, line2, size2);
+-            return true;
+-        }
+-        put(line1, size1, "group (unknown channel)");
+-    } else if (type == 4 && plen >= 101) {
+-        // advert: public key (32), timestamp (4), signature (64), app data: flags, [lat, lon], [f1], [f2], name
+-        int flags = p[100], o = 101;
+-        if (flags & 0x10) o += 8;
+-        if (flags & 0x20) o += 2;
+-        if (flags & 0x40) o += 2;
+-        put(line1, size1, "advert ", (flags & 0x0F) == 2 ? "(repeater)" : (flags & 0x0F) == 1 ? "(client)"
+-                                                                                              : "");
+-        if ((flags & 0x80) && o < plen) ascii(p + o, plen - o, line2, size2);
+-    }
+-    return false;
+-}
+-
+-}  // namespace ui::external_app::lora_rx
+diff --git a/firmware/application/external/lora_rx/meshcore.hpp b/firmware/application/external/lora_rx/meshcore.hpp
+deleted file mode 100644
+index ab7d1f4..0000000
+--- a/firmware/application/external/lora_rx/meshcore.hpp
++++ /dev/null
+@@ -1,36 +0,0 @@
+-/*
+- * LoRa RX - MeshCore packet parsing and group channel decryption (SHA-256, HMAC, AES-128-ECB).
+- *
+- * This file is part of PortaPack.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License as published by
+- * the Free Software Foundation; either version 2, or (at your option)
+- * any later version.
+- */
+-
+-#ifndef __LORA_RX_MESHCORE_H__
+-#define __LORA_RX_MESHCORE_H__
+-
+-#include <cstddef>
+-#include <cstdint>
+-
+-namespace ui::external_app::lora_rx {
+-
+-struct Channel {
+-    char name[17];
+-    uint8_t key[16];
+-    uint8_t hash;
+-};
+-
+-void sha256(const uint8_t* data, size_t len, uint8_t out[32]);
+-void channel_from_name(const char* name, Channel& ch);  // "#name": key = SHA-256(name)[0..15]
+-void channel_set_key(Channel& ch);                      // computes ch.hash from ch.key
+-
+-// Decodes a MeshCore packet into two text lines (ASCII, '\0' terminated):
+-// line1 = packet kind / channel, line2 = message text (or empty). Returns true if decrypted.
+-bool meshcore_decode(const uint8_t* pkt, int len, const Channel* chans, int nchans, char* line1, int size1, char* line2, int size2);
+-
+-}  // namespace ui::external_app::lora_rx
+-
+-#endif
+diff --git a/firmware/application/external/lora_rx/ui_lora_rx.cpp b/firmware/application/external/lora_rx/ui_lora_rx.cpp
+index 0574de1..e6f09be 100644
+--- a/firmware/application/external/lora_rx/ui_lora_rx.cpp
++++ b/firmware/application/external/lora_rx/ui_lora_rx.cpp
+@@ -1,8 +1,5 @@
+ /*
+- * LoRa RX - MeshCore receiver.
+- *
+- * Channels: Public (built in) + lines of /LORA/CHANNELS.TXT: "#name" (hashtag channel)
+- * or "Name=<32 hex digits>" (private channel key). Log: /LOGS/LORA_RX.TXT.
++ * MeshCore - group channel chat over LoRa (BW 62.5 kHz, SF7: the US/Canada preset).
+  *
+  * This file is part of PortaPack.
+  *
+@@ -16,50 +13,52 @@
+ #pragma GCC optimize("no-ipa-cp")
+ 
+ #include "ui_lora_rx.hpp"
++#include "lora_tx_request.hpp"
++#include "mesh_crypto.hpp"
+ 
+ #include "baseband_api.hpp"
+ #include "file.hpp"
+ #include "portapack.hpp"
++#include "portapack_persistent_memory.hpp"
++#include "portapack_shared_memory.hpp"
+ #include "rtc_time.hpp"
+ #include "string_format.hpp"
+-#include "ui_font_fixed_5x8.hpp"
+-#include "ui_font_fixed_8x16.hpp"
++#include "ui_textentry.hpp"
+ 
++#include <algorithm>
+ #include <cstring>
+ 
+ using namespace portapack;
++using namespace meshcore;
+ 
+ namespace ui::external_app::lora_rx {
+ 
+ namespace {
+-constexpr uint32_t default_freq = 869618000;  // MeshCore EU/UK narrow
++constexpr uint32_t default_freq = 910525000;  // MeshCore USA/Canada (recommended)
++constexpr int SF = 7;
++constexpr int CR = 1;  // 4/5, as MeshCore sends
++constexpr int PREAMBLE = 16;
++constexpr uint8_t SYNC_WORD = 0x12;
++constexpr uint32_t TX_SAMPLE_RATE = 2000000;
++constexpr int32_t TX_LO_OFFSET = 500000;  // the image generates the signal fs/4 above the LO
++constexpr uint32_t TX_SETTLE_MS = 20;     // synthesizer lock before the first chirp
++constexpr uint32_t TX_DRAIN_MS = 20;      // the last DMA buffers still going out
++constexpr uint32_t LBT_MAX_WAIT_MS = 3000;
++constexpr uint32_t CLOCK_MIN = 1735689600u;       // 2025-01-01: older timestamps mean an unset clock
++constexpr uint32_t ADVERT_START_DELAY_MS = 5000;  // the receiver settles, a message may set the clock
++constexpr uint32_t ADVERT_CLOCK_WAIT_MS = 60000;  // then announce anyway
++constexpr size_t SIGNER_STACK = 4608;             // Ed25519 needs ~3.5 KB
+ const uint8_t public_key[16] = {0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72};
++const portapack::spi_flash::image_tag_t image_tag{'P', 'L', 'R', 'A'};
+ 
+-// Small fixed-size string builder (the M0 stack is small: keep N to what each line needs).
+-template <int N>
+-struct Buf {
+-    char s[N];
+-    int n{0};
+-    Buf& str(const char* p) {
+-        while (*p && n < N - 2) s[n++] = *p++;
+-        s[n] = 0;
+-        return *this;
+-    }
+-    Buf& num(int32_t v) {
+-        char t[12];
+-        int k = 0;
+-        bool neg = v < 0;
+-        uint32_t u = neg ? -v : v;
+-        do {
+-            t[k++] = '0' + u % 10;
+-            u /= 10;
+-        } while (u);
+-        if (neg) t[k++] = '-';
+-        while (k && n < N - 2) s[n++] = t[--k];
+-        s[n] = 0;
+-        return *this;
+-    }
+-};
++// chat layout
++constexpr int BIG_W = 8, BIG_H = 16, SMALL_W = 5, SMALL_H = 8;
++constexpr int BUBBLE_COLS = 26;  // text columns in a bubble (208 px)
++constexpr int INFO_COLS = 46;
++constexpr int GAP = 6;  // between messages
++const Color name_colors[6] = {Color::yellow(), Color::cyan(), Color::magenta(), Color::orange(), Color{144, 238, 144}, Color{135, 170, 255}};
++const Color bubble_other{44, 44, 52};
++const Color bubble_own{0, 70, 30};
+ 
+ int hexval(char c) {
+     if (c >= '0' && c <= '9') return c - '0';
+@@ -67,69 +66,459 @@ int hexval(char c) {
+     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+     return -1;
+ }
++
++void to_hex(const uint8_t* d, int n, std::string& out) {
++    static const char hd[] = "0123456789abcdef";
++    out.clear();
++    for (int i = 0; i < n; i++) {
++        out += hd[d[i] >> 4];
++        out += hd[d[i] & 15];
++    }
++}
++
++bool from_hex(const std::string& s, uint8_t* out, int n) {
++    if ((int)s.size() != 2 * n) return false;
++    for (int i = 0; i < n; i++) {
++        const int a = hexval(s[2 * i]), b = hexval(s[2 * i + 1]);
++        if (a < 0 || b < 0) return false;
++        out[i] = a << 4 | b;
++    }
++    return true;
++}
++
++// days since 1970-01-01 (H. Hinnant's days_from_civil)
++int32_t days_from_civil(int y, int m, int d) {
++    y -= m <= 2;
++    const int era = (y >= 0 ? y : y - 399) / 400;
++    const int yoe = y - era * 400;
++    const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
++    const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++    return era * 146097 + doe - 719468;
++}
++
++uint32_t rtc_unix(const rtc::RTC& t) {
++    return (uint32_t)days_from_civil(t.year(), t.month(), t.day()) * 86400u + t.hour() * 3600u + t.minute() * 60u + t.second();
++}
++
++lora::TxRequest& tx_request() {
++    return *reinterpret_cast<lora::TxRequest*>(shared_memory.bb_data.data);
++}
++
++// word wrap: end of the row that starts at pos
++int row_end(const std::string& s, int pos, int cols) {
++    const int n = (int)s.size();
++    if (n - pos <= cols) return n;
++    for (int i = pos + cols; i > pos + cols / 2; i--)
++        if (s[i] == ' ') return i;
++    return pos + cols;
++}
++
++int next_row(const std::string& s, int pos, int cols) {
++    pos = row_end(s, pos, cols);
++    while (pos < (int)s.size() && s[pos] == ' ') pos++;
++    return pos;
++}
++
++int rows_of(const std::string& s, int cols) {
++    int rows = 1;
++    for (int pos = next_row(s, 0, cols); pos < (int)s.size(); pos = next_row(s, pos, cols)) rows++;
++    return rows;
++}
++
++// widest row in characters
++int widest_row(const std::string& s, int cols) {
++    int w = 0;
++    for (int pos = 0; pos < (int)s.size(); pos = next_row(s, pos, cols)) w = std::max(w, row_end(s, pos, cols) - pos);
++    return w;
++}
++
++Color name_color(const std::string& name) {
++    uint32_t h = 0;
++    for (char c : name) h = h * 31 + (uint8_t)c;
++    return name_colors[h % 6];
++}
++
++std::string num(int32_t v) {
++    return to_string_dec_int(v);
++}
++
++// Signer thread: the key (first time), then the advert signature over pub || ts || app data.
++msg_t signer_main(void* arg) {
++    auto& j = *static_cast<AdvertJob*>(arg);
++    if (!j.have_pub) {
++        for (int tries = 0; tries < 8; tries++) {
++            mesh_crypto::ed25519_public_key(j.seed, j.pub);
++            if (j.pub[0] != 0x00 && j.pub[0] != 0xFF) break;  // reserved node hashes in MeshCore
++            mesh_crypto::sha256(j.seed, 32, j.seed);
++        }
++    }
++    uint8_t msg[32 + 4 + MESHCORE_ADVERT_DATA];
++    memcpy(msg, j.pub, 32);
++    for (int k = 0; k < 4; k++) msg[32 + k] = j.ts >> (8 * k);
++    memcpy(msg + 36, j.data, j.dlen);
++    mesh_crypto::ed25519_sign(j.sig, msg, 36 + j.dlen, j.seed, j.pub);
++    return 0;
++}
+ }  // namespace
+ 
++// ---------------------------------------------------------------- ChatLog
++
++void ChatLog::add(Kind kind, int8_t channel, uint32_t id, const std::string& meta, const std::string& details, const std::string& text) {
++    newest_ = (newest_ + 1) % MAX_ENTRIES;
++    if (count_ < MAX_ENTRIES) count_++;
++    Entry& e = ring_[newest_];
++    e.kind = kind;
++    e.channel = channel;
++    e.sent = false;
++    e.heard = 0;
++    e.id = id;
++    e.name_len = (uint8_t)std::min<size_t>(meta.size(), 255);
++    e.meta = meta;
++    if (!details.empty()) e.meta += "  " + details;
++    e.text = text;
++    // scrolled back: the messages in view stay put
++    if (scroll_ && visible(e)) scroll_ = std::min(scroll_ + height_of(e), max_scroll());
++    set_dirty();
++}
++
++bool ChatLog::mark_own(uint32_t id, bool repeat) {
++    for (int k = 0; k < count_; k++) {
++        Entry& e = ring_[(newest_ - k + MAX_ENTRIES) % MAX_ENTRIES];
++        if (e.kind != Kind::Own || e.id != id) continue;
++        if (!repeat)
++            e.sent = true;
++        else if (e.heard < 99)
++            e.heard++;
++        set_dirty();
++        return true;
++    }
++    return false;
++}
++
++void ChatLog::set_channel(int8_t channel) {
++    channel_ = channel;
++    scroll_ = 0;
++    set_dirty();
++}
++
++bool ChatLog::scroll_by(int px) {
++    const int target = std::clamp(scroll_ + px, 0, max_scroll());
++    if (target == scroll_) return false;
++    scroll_ = target;
++    set_dirty();
++    return true;
++}
++
++bool ChatLog::on_touch(const TouchEvent event) {
++    // drag down: older messages
++    if (event.type == TouchEvent::Type::Move) scroll_by(event.point.y() - touch_y_);
++    touch_y_ = event.point.y();
++    return true;
++}
++
++int ChatLog::height_of(const Entry& e) const {
++    if (e.kind == Kind::Info) return rows_of(e.text, INFO_COLS) * (SMALL_H + 1) + GAP;
++    return SMALL_H + 2 + rows_of(e.text, BUBBLE_COLS) * BIG_H + 4 + GAP;
++}
++
++int ChatLog::max_scroll() const {
++    int h = 0;
++    for (int k = 0; k < count_; k++)
++        if (visible(at(k))) h += height_of(at(k));
++    return std::max(0, h - screen_rect().height());
++}
++
++void ChatLog::own_meta(const Entry& e, std::string& out) const {
++    out = e.meta;
++    if (!e.sent)
++        out += "  sending...";
++    else if (e.heard)
++        out += "  heard " + num(e.heard) + "x";
++    else
++        out += "  sent";
++}
++
++void ChatLog::draw_entry(Painter& painter, const Entry& e, int y, const Rect& clip) const {
++    const Color bg = Theme::getInstance()->bg_darkest->background;
++    const auto& big = ui::font::fixed_8x16;
++    const auto& small = ui::font::fixed_5x8;
++    auto inside = [&](int top, int h) { return top >= clip.top() && top + h <= clip.bottom(); };
++    auto small_text = [&](int x, int top, Color c, const std::string& s, int from, int to) {
++        if (to > from && inside(top, SMALL_H)) painter.draw_string({x, top}, small, c, bg, std::string_view{s.data() + from, (size_t)(to - from)});
++    };
++
++    if (e.kind == Kind::Info) {
++        for (int pos = 0; pos < (int)e.text.size(); pos = next_row(e.text, pos, INFO_COLS)) {
++            const int end = row_end(e.text, pos, INFO_COLS);
++            small_text(clip.left() + (clip.width() - (end - pos) * SMALL_W) / 2, y, Color::grey(), e.text, pos, end);
++            y += SMALL_H + 1;
++        }
++        return;
++    }
++
++    const bool own = e.kind == Kind::Own;
++    // header: "name  12:03  +5dB  1 hop" (others) or "12:03  heard 2x" (own, right-aligned)
++    if (own) {
++        std::string m;
++        own_meta(e, m);
++        const Color c = !e.sent ? Color::yellow() : e.heard ? Color::green()
++                                                            : Color::grey();
++        small_text(clip.right() - 4 - (int)m.size() * SMALL_W, y, c, m, 0, (int)m.size());
++    } else {
++        small_text(clip.left() + 4, y, name_color(e.meta.substr(0, e.name_len)), e.meta, 0, e.name_len);
++        small_text(clip.left() + 4 + e.name_len * SMALL_W, y, Color::grey(), e.meta, e.name_len, (int)e.meta.size());
++    }
++    y += SMALL_H + 2;
++
++    // bubble
++    const int rows = rows_of(e.text, BUBBLE_COLS);
++    const int w = widest_row(e.text, BUBBLE_COLS) * BIG_W + 8;
++    const int h = rows * BIG_H + 4;
++    const int x = own ? clip.right() - 2 - w : clip.left() + 2;
++    const Color fill = own ? bubble_own : bubble_other;
++    const int top = std::max(y, (int)clip.top()), bottom = std::min(y + h, (int)clip.bottom());
++    if (bottom > top) painter.fill_rectangle({x, top, w, bottom - top}, fill);
++    int ty = y + 2;
++    for (int pos = 0; pos < (int)e.text.size(); pos = next_row(e.text, pos, BUBBLE_COLS)) {
++        const int end = row_end(e.text, pos, BUBBLE_COLS);
++        if (inside(ty, BIG_H)) painter.draw_string({x + 4, ty}, big, Color::white(), fill, std::string_view{e.text.data() + pos, (size_t)(end - pos)});
++        ty += BIG_H;
++    }
++}
++
++void ChatLog::paint(Painter& painter) {
++    const Rect r = screen_rect();
++    const Color bg = Theme::getInstance()->bg_darkest->background;
++    const auto& small = ui::font::fixed_5x8;
++    painter.fill_rectangle(r, bg);
++
++    // from the bottom up: entry k ends where entry k-1 starts
++    int bottom = r.bottom() + scroll_;
++    bool any = false;
++    for (int k = 0; k < count_ && bottom > r.top(); k++) {
++        const Entry& e = at(k);
++        if (!visible(e)) continue;
++        if (e.kind != Kind::Info) any = true;
++        const int h = height_of(e);
++        const int top = bottom - h;
++        if (top < r.bottom()) draw_entry(painter, e, top, r);
++        bottom = top;
++    }
++    if (!any && !scroll_) {
++        const int y = r.top() + r.height() / 3;
++        const char* l1 = "No messages here yet.";
++        const char* l2 = "Press Write to send one.";
++        painter.draw_string({r.left() + (r.width() - (int)strlen(l1) * SMALL_W) / 2, y}, small, Color::grey(), bg, l1);
++        painter.draw_string({r.left() + (r.width() - (int)strlen(l2) * SMALL_W) / 2, y + SMALL_H + 4}, small, Color::grey(), bg, l2);
++    }
++    if (scroll_) {
++        const char* more = " newer messages below ";
++        const int w = strlen(more) * SMALL_W;
++        painter.draw_string({r.left() + (r.width() - w) / 2, r.bottom() - SMALL_H}, small, bg, Color::cyan(), more);
++    }
++}
++
++void ChatLog::getAccessibilityText(std::string& result) {
++    result = "";
++    for (int k = 0; k < count_; k++)
++        if (visible(at(k))) {
++            result = at(k).meta + ": " + at(k).text;
++            return;
++        }
++}
++
++void ChatLog::getWidgetName(std::string& result) {
++    result = "ChatLog";
++}
++
++// ---------------------------------------------------------------- setup
++
++MeshSettingsView::MeshSettingsView(NavigationView& nav, MeshSettings& settings, int32_t fix_hz, int fix_packets)
++    : nav_{nav}, settings_{settings}, name_{settings.name} {
++    add_children({&labels, &button_name, &field_frequency, &field_tx_gain, &check_tx_amp, &check_auto_fix,
++                  &text_fix, &check_advert, &check_relay, &check_log, &text_id, &button_advert, &button_save});
++    button_name.set_text(name_);
++    button_name.on_select = [this](Button&) {
++        text_prompt(nav_, name_, 20, ENTER_KEYBOARD_MODE_ALPHA, [this](std::string& s) {
++            button_name.set_text(s);
++        });
++    };
++    field_frequency.set_step(1000);
++    field_tx_gain.set_value(settings_.tx_gain);
++    check_tx_amp.set_value(settings_.tx_amp);
++    check_auto_fix.set_value(settings_.auto_fix);
++    check_log.set_value(settings_.log);
++    check_advert.set_value(settings_.advert_start);
++    check_relay.set_value(settings_.relay);
++    text_fix.set(fix_packets ? "measured " + num(fix_hz) + " Hz" : std::string{"no packets heard yet"});
++    text_id.set(settings_.pubkey.size() >= 8 ? "Node ID " + settings_.pubkey.substr(0, 8) : std::string{"Node ID: made at the first announce"});
++    button_save.on_select = [this](Button&) {
++        save();
++        nav_.pop();
++    };
++    button_advert.on_select = [this](Button&) {
++        save();
++        settings_.advert_now = true;
++        nav_.pop();
++    };
++}
++
++void MeshSettingsView::save() {
++    if (!name_.empty()) settings_.name = name_;
++    settings_.tx_gain = field_tx_gain.value();
++    settings_.tx_amp = check_tx_amp.value();
++    settings_.auto_fix = check_auto_fix.value();
++    settings_.log = check_log.value();
++    settings_.advert_start = check_advert.value();
++    settings_.relay = check_relay.value();
++}
++
++// ---------------------------------------------------------------- channel list
++
++ChannelPickerView::ChannelPickerView(NavigationView& nav, LoraRxView& main)
++    : nav_{nav}, main_{main} {
++    add_children({&menu});
++    fill();
++}
++
++void ChannelPickerView::fill() {
++    menu.clear();
++    for (int i = 0; i < main_.nchannels; i++) {
++        std::string t = main_.channels[i].name;
++        if (main_.unread_[i]) t += "  (" + num(main_.unread_[i]) + " new)";
++        menu.add_item({t, i == main_.channel_ ? Color::green() : Color::white(), nullptr, [this, i](KeyEvent) {
++                           main_.select_channel(i);
++                           nav_.pop();
++                       }});
++    }
++    menu.add_item({"Add a #channel", Color::grey(), &bitmap_icon_add, [this](KeyEvent) {
++                       new_name_ = "#";
++                       text_prompt(nav_, new_name_, 16, ENTER_KEYBOARD_MODE_ALPHA, [this](std::string& s) {
++                           if (main_.add_channel(s)) fill();
++                       });
++                   }});
++    menu.set_highlighted(main_.channel_);
++}
++
++// ---------------------------------------------------------------- main view
++
+ LoraRxView::LoraRxView(NavigationView& nav)
+     : nav_{nav} {
+-    baseband::run_image(portapack::spi_flash::image_tag_t{'P', 'L', 'R', 'A'});
++    tx_request().magic = 0;  // the image receives
++    baseband::run_image(image_tag);
+ 
+-    add_children({&labels, &field_lna, &field_vga, &field_rf_amp, &rssi,
+-                  &field_frequency, &field_agc, &text_status, &messages});
+-    // the baseband image must be running before the waterfall is added
+-    waterfall = new spectrum::WaterfallView(true);
+-    add_child(waterfall);
+-    layout({0, 0, screen_width, screen_height - 16});  // set_parent_rect() redoes it with the real size
++    add_children({&button_channel, &text_rxtx, &rssi, &text_status, &chat, &button_write, &button_setup});
++    text_status.set_style(&style_status_);
+ 
+-    if (field_frequency.value() < 860000000 || field_frequency.value() > 930000000)
+-        field_frequency.set_value(default_freq);
+-    field_frequency.set_step(1000);
++    first_run_ = !settings_.loaded();
++    rx_freq_ = receiver_model.target_frequency();
++    if (rx_freq_ < 860000000 || rx_freq_ > 930000000) rx_freq_ = default_freq;
++    start_receiver();
+ 
+-    receiver_model.set_modulation(ReceiverModel::Mode::WidebandFMAudio);
+-    receiver_model.set_sampling_rate(2000000);
+-    receiver_model.set_baseband_bandwidth(1750000);
+-    receiver_model.enable();
++    load_channels();
++    for (int i = 0; i < nchannels; i++)
++        if (mesh_.channel == channels[i].name) channel_ = i;
++    chat.set_channel(channel_);
+ 
+-    field_agc.set_by_value(1);
+-    field_agc.on_change = [this](size_t, OptionsField::value_t v) {
+-        agc_on = v != 0;
+-        quiet_reports = 0;
+-        if (agc_on) apply_gain();
+-        update_status();
++    button_channel.on_select = [this](Button&) {
++        nav_.push<ChannelPickerView>(*this);
++    };
++    button_write.on_select = [this]() {
++        draft_.clear();
++        const int room = MESHCORE_MAX_TEXT - (int)mesh_.name.size() - 2;
++        text_prompt(nav_, draft_, room < 20 ? 20 : room, ENTER_KEYBOARD_MODE_ALPHA, [this](std::string& s) {
++            if (!s.empty()) send(s);
++        });
++    };
++    button_setup.on_select = [this]() {
++        if (state_ == State::Rx) open_setup();
+     };
+-    apply_gain();
+ 
+-    load_channels();
+-    Buf<160> b;
+-    for (int i = 0; i < nchannels; i++) b.str(i ? ", " : "").str(channels[i].name);
+-    if (channels_ignored) b.str("  (+").num(channels_ignored).str(" ignored: 16 max)");
+-    messages.add("", "", 0, MessageList::Kind::Info, "Channels", b.s);
+-    update_status();
++    opened_ = chTimeNow();
++    identity_store(false);
++    if (mesh_.advert_start) advert_ = Advert::Startup;
++    rtc::RTC now;
++    rtc_time::now(now);
++    if (now.year() < 2025) info("The clock isn't set: it will follow the first message received.");
++    update_header();
+ }
+ 
+ LoraRxView::~LoraRxView() {
+-    if (waterfall) {
+-        remove_child(waterfall);
+-        Widget* w = waterfall;
+-        delete w;  // through the virtual destructor
+-    }
+-    receiver_model.disable();
++    if (signer_) chThdWait(signer_);  // a second at most
++    delete job_;
++    if (state_ == State::Tx)
++        transmitter_model.disable();
++    else
++        receiver_model.disable();
+     baseband::shutdown();
++    tx_request().magic = 0;
++    // TX tuning moves the shared target frequency: put back the channel for the saved settings
++    receiver_model.set_target_frequency(rx_freq_);
+ }
+ 
+-void LoraRxView::layout(Rect r) {
+-    const int top = UI_POS_Y(3);
+-    const int wf_h = r.height() / 4;
+-    messages.set_parent_rect({0, top, r.width(), r.height() - wf_h - top});
+-    if (waterfall) waterfall->set_parent_rect({0, r.height() - wf_h, r.width(), wf_h});
++void LoraRxView::focus() {
++    button_write.focus();
+ }
+ 
+-void LoraRxView::set_parent_rect(const Rect new_parent_rect) {
+-    View::set_parent_rect(new_parent_rect);
+-    layout(new_parent_rect);
++bool LoraRxView::on_encoder(const EncoderEvent delta) {
++    chat.scroll_by(-delta * 24);
++    return true;
+ }
+ 
+-void LoraRxView::focus() {
+-    field_frequency.focus();
++void LoraRxView::open_setup() {
++    // no sending while it's open: the frequency field tunes the radio
++    setup_open_ = true;
++    nav_.push<MeshSettingsView>(mesh_, cfo_fix(), cfo_count_);
++    nav_.set_on_pop([this]() {
++        setup_open_ = false;
++        rx_freq_ = receiver_model.target_frequency();
++        if (mesh_.relay && mesh_.pubkey.empty()) mesh_.advert_now = true;  // relaying needs a node ID
++        if (mesh_.advert_now) {
++            mesh_.advert_now = false;
++            begin_advert();
++        }
++        update_header();
++    });
++}
++
++void LoraRxView::start_receiver() {
++    receiver_model.set_target_frequency(rx_freq_);
++    receiver_model.set_modulation(ReceiverModel::Mode::WidebandFMAudio);
++    receiver_model.set_sampling_rate(2000000);
++    receiver_model.set_baseband_bandwidth(1750000);
++    receiver_model.enable();
++    apply_gain();
++}
++
++void LoraRxView::update_header() {
++    // channel button: the channel, and how many unread messages wait on the others
++    int other = 0;
++    for (int i = 0; i < nchannels; i++)
++        if (i != channel_) other += unread_[i];
++    std::string b = channels[channel_].name;
++    if (other) b += " +" + num(other);
++    button_channel.set_text(b);
++
++    const bool hot = state_ != State::Rx || advert_ == Advert::Signing;
++    text_rxtx.set_style(state_ == State::Tx ? &style_tx_ : hot ? &style_wait_
++                                                               : &style_rx_);
++    text_rxtx.set(state_ == State::Tx ? "   TX" : hot ? "  WAIT"
++                                                      : "   RX");
++    std::string s;
++    if (advert_ == Advert::Signing)
++        s = "Signing the announce...";
++    else if (state_ == State::Waiting)
++        s = "Waiting for a quiet channel...";
++    else if (state_ == State::Tx)
++        s = "Sending...";
++    else {
++        s = to_string_short_freq(rx_freq_) + " MHz  " + num(count_ok) + " heard";
++        if (count_ok) s += " " + num(last_snr_) + "dB";
++        if (mesh_.relay) s += "  relayed " + num(relayed_);
++        if (overruns) s += "  !" + num(overruns);  // the decoder fell behind (should stay 0)
++    }
++    text_status.set_style(hot ? &style_status_hot_ : &style_status_);
++    text_status.set(s);
+ }
+ 
+ void LoraRxView::load_channels() {
+@@ -150,18 +539,13 @@ void LoraRxView::load_channels() {
+     if (r.is_error()) return;
+ 
+     char* p = &text[0];
+-    while (*p) {
++    while (*p && nchannels < MAX_CHANNELS) {
+         char* line = p;
+         while (*p && *p != '\n') p++;
+         char* e = p;
+         if (*p) p++;
+         while (e > line && (e[-1] == '\r' || e[-1] == ' ')) e--;
+         *e = 0;
+-        const bool is_channel = (line[0] == '#' && line[1]) || strchr(line, '=');
+-        if (is_channel && nchannels >= MAX_CHANNELS) {
+-            channels_ignored++;
+-            continue;
+-        }
+         Channel& ch = channels[nchannels];
+         if (line[0] == '#' && line[1]) {
+             channel_from_name(line, ch);
+@@ -169,13 +553,13 @@ void LoraRxView::load_channels() {
+         } else if (char* eq = strchr(line, '=')) {
+             *eq = 0;
+             const char* h = eq + 1;
+-            bool ok = strlen(h) >= 32;
++            bool ok = strlen(h) >= 32 && line[0];
+             for (int i = 0; ok && i < 16; i++) {
+                 int a = hexval(h[2 * i]), b = hexval(h[2 * i + 1]);
+                 if (a < 0 || b < 0) ok = false;
+                 ch.key[i] = a << 4 | b;
+             }
+-            if (ok && line[0]) {
++            if (ok) {
+                 strncpy(ch.name, line, 16);
+                 ch.name[16] = 0;
+                 channel_set_key(ch);
+@@ -185,14 +569,267 @@ void LoraRxView::load_channels() {
+     }
+ }
+ 
+-void LoraRxView::update_status() {
+-    Buf<48> b;
+-    b.str("Packets ").num(count_all).str(" ok ").num(count_ok);
+-    b.str(agc_on ? "  AGC " : "  Gain ").num(field_lna.value() + field_vga.value()).str("dB");
+-    if (overruns) b.str(" !").num(overruns);  // decoder fell behind (should stay 0)
+-    text_status.set(std::string_view{b.s, (size_t)b.n});
++void LoraRxView::select_channel(int i) {
++    if (i < 0 || i >= nchannels) return;
++    channel_ = i;
++    unread_[i] = 0;
++    mesh_.channel = channels[i].name;
++    chat.set_channel(i);
++    update_header();
++}
++
++bool LoraRxView::add_channel(std::string name) {
++    // hashtag channels are lower case (the key is SHA-256 of the name)
++    for (auto& c : name)
++        if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
++    if (name.empty() || name[0] != '#') name.insert(name.begin(), '#');
++    if (name.size() < 2) return false;
++    if (name.size() > 16) name.resize(16);
++    for (int i = 0; i < nchannels; i++)
++        if (name == channels[i].name) {
++            select_channel(i);
++            return true;
++        }
++    if (nchannels >= MAX_CHANNELS) return false;
++    ensure_directory(u"/LORA");
++    File f;
++    if (f.append(u"/LORA/CHANNELS.TXT")) return false;
++    f.write_line("");  // in case the file doesn't end with a newline
++    f.write_line(name);
++    f.close();
++    channel_from_name(name.c_str(), channels[nchannels]);
++    select_channel(nchannels++);
++    return true;
++}
++
++void LoraRxView::info(const std::string& text) {
++    chat.add(ChatLog::Kind::Info, -1, 0, "", "", text);
+ }
+ 
++// ---------------------------------------------------------------- clock
++
++void LoraRxView::learn_clock(uint32_t ts) {
++    if (clock_learned_ || ts < CLOCK_MIN) return;
++    rtc::RTC now;
++    rtc_time::now(now);
++    const int32_t d = (int32_t)(ts - rtc_unix(now));
++    if (now.year() >= 2025 && d > -14 * 3600 && d < 14 * 3600)
++        clock_offset_ = (d >= 0 ? d + 450 : d - 450) / 900 * 900;  // the RTC runs on local time
++    else
++        clock_offset_ = d;  // the RTC isn't set
++    clock_learned_ = true;
++}
++
++uint32_t LoraRxView::now_unix() const {
++    rtc::RTC now;
++    rtc_time::now(now);
++    return rtc_unix(now) + (clock_learned_ ? clock_offset_ : 0);
++}
++
++std::string LoraRxView::time_text() const {
++    rtc::RTC now;
++    rtc_time::now(now);
++    int h, m;
++    if (now.year() >= 2025) {
++        h = now.hour();  // local time, as set
++        m = now.minute();
++    } else if (clock_learned_) {
++        const uint32_t t = now_unix();  // UTC, from the messages
++        h = (t / 3600) % 24;
++        m = (t / 60) % 60;
++    } else {
++        return "--:--";
++    }
++    return to_string_dec_uint(h, 2, '0') + ":" + to_string_dec_uint(m, 2, '0');
++}
++
++// ---------------------------------------------------------------- TX frequency correction
++
++void LoraRxView::add_cfo(int16_t hz) {
++    cfo_[cfo_next_] = hz;
++    cfo_next_ = (cfo_next_ + 1) % CFO_N;
++    if (cfo_count_ < CFO_N) cfo_count_++;
++}
++
++int32_t LoraRxView::cfo_fix() const {
++    // a packet heard f Hz above our tuning: our reference runs low, so send f Hz higher
++    if (!cfo_count_) return 0;
++    int32_t sum = 0;
++    for (int i = 0; i < cfo_count_; i++) sum += cfo_[i];
++    return std::clamp<int32_t>(sum / cfo_count_, -15000, 15000);
++}
++
++// ---------------------------------------------------------------- sending
++
++void LoraRxView::send(const std::string& text) {
++    if (persistent_memory::config_tx_disabled()) {
++        info("TX is disabled in the Mayhem settings.");
++        return;
++    }
++    const int len = meshcore_group_text(channels[channel_], now_unix(), mesh_.name.c_str(), text.c_str(), tx_pkt_, sizeof(tx_pkt_));
++    char none[2];
++    MeshPacket mp;
++    meshcore_parse(tx_pkt_, len, nullptr, 0, mp, none, sizeof(none));
++    chat.add(ChatLog::Kind::Own, channel_, mp.id, time_text(), "", text);
++    seen_.first(mp.id);  // its repeats: counted, not shown or relayed
++    if (!len || !out_.push(tx_pkt_, len, mp.id, chTimeNow())) info("Could not send that message.");
++}
++
++// tx_pkt_ (len bytes) out as soon as the channel is quiet
++bool LoraRxView::queue_packet(int len, uint32_t id) {
++    if (state_ != State::Rx) return false;
++    tx_nsym_ = lora_encode(tx_pkt_, len, SF, CR, tx_sym_, sizeof(tx_sym_));
++    if (!tx_nsym_) return false;
++    tx_id_ = id;
++    state_ = State::Waiting;
++    wait_since_ = chTimeNow();
++    update_header();
++    if (!busy_) start_tx();
++    return true;
++}
++
++void LoraRxView::start_tx() {
++    state_ = State::Tx;
++    update_header();
++    receiver_model.disable();
++    baseband::shutdown();
++    chThdSleepMilliseconds(50);
++
++    auto& req = tx_request();
++    req.magic = lora::TxRequest::MAGIC;
++    req.go = 0;
++    req.sf = SF;
++    req.preamble = PREAMBLE;
++    req.sync_word = SYNC_WORD;
++    req.nsym = tx_nsym_;
++    req.reserved = 0;
++    memcpy(req.sym, tx_sym_, tx_nsym_);
++    baseband::run_image(image_tag);
++
++    const int32_t fix = mesh_.auto_fix ? cfo_fix() : 0;
++    transmitter_model.set_target_frequency(rx_freq_ + fix - TX_LO_OFFSET);
++    transmitter_model.set_sampling_rate(TX_SAMPLE_RATE);
++    transmitter_model.set_baseband_bandwidth(1750000);
++    transmitter_model.set_rf_amp(mesh_.tx_amp);
++    transmitter_model.set_tx_gain(mesh_.tx_gain);
++    // the image sends nothing until `go`: the start of the preamble would go out unlocked
++    transmitter_model.enable();
++    chThdSleepMilliseconds(TX_SETTLE_MS);
++    req.go = 1;
++    tx_started_ = chTimeNow();
++    tx_timeout_ = MS2ST(lora_airtime_ms(tx_nsym_, SF, PREAMBLE) + 1000);
++}
++
++void LoraRxView::start_rx() {
++    if (state_ != State::Tx) return;
++    chThdSleepMilliseconds(TX_DRAIN_MS);
++    transmitter_model.disable();
++    baseband::shutdown();
++    chThdSleepMilliseconds(50);
++    tx_request().magic = 0;
++    baseband::run_image(image_tag);
++    start_receiver();
++    state_ = State::Rx;
++    busy_ = false;
++    chat.mark_own(tx_id_, false);
++    update_header();
++}
++
++// ---------------------------------------------------------------- announcing
++
++void LoraRxView::begin_advert() {
++    if (advert_ == Advert::Signing || advert_ == Advert::Ready) return;
++    if (!job_) job_ = new AdvertJob{};
++    AdvertJob& j = *job_;
++    j.have_pub = from_hex(mesh_.identity, j.seed, 32) && from_hex(mesh_.pubkey, j.pub, 32);
++    if (!j.have_pub) {
++        // new identity: receiver noise (stirred into bb_data by the image) and the time, hashed
++        mesh_crypto::Sha256 h;
++        h.update(shared_memory.bb_data.data + lora::NOISE_OFFSET, lora::NOISE_BYTES);
++        const uint32_t extra[4] = {chTimeNow(), now_unix(), count_ok, (uint32_t)cfo_[0]};
++        h.update(reinterpret_cast<const uint8_t*>(extra), sizeof(extra));
++        h.final(j.seed);
++    }
++    uint32_t ts = now_unix();
++    if (ts <= mesh_.advert_ts) ts = mesh_.advert_ts + 1;  // MeshCore drops adverts not newer than the last
++    j.ts = ts;
++    j.dlen = meshcore_advert_data(mesh_.name.c_str(), j.data);
++    signer_ = chThdCreateFromHeap(nullptr, THD_WA_SIZE(SIGNER_STACK), NORMALPRIO - 1, signer_main, job_);
++    if (!signer_) {
++        info("Announce failed: not enough memory.");
++        advert_ = Advert::Idle;
++        return;
++    }
++    advert_ = Advert::Signing;
++    update_header();
++}
++
++void LoraRxView::identity_store(bool save) {
++    SettingBindings b{
++        {"identity"sv, &mesh_.identity},
++        {"pubkey"sv, &mesh_.pubkey},
++        {"advert_ts"sv, &mesh_.advert_ts},
++    };
++    if (save)
++        save_settings("meshcore_id", b);
++    else
++        load_settings("meshcore_id", b);
++}
++
++void LoraRxView::finish_advert() {
++    AdvertJob& j = *job_;
++    if (!j.have_pub) {
++        to_hex(j.seed, 32, mesh_.identity);  // keep the identity
++        to_hex(j.pub, 32, mesh_.pubkey);
++    }
++    mesh_.advert_ts = j.ts;
++    identity_store(true);  // now: the network keeps this key and the newest timestamp
++    const int len = meshcore_advert_packet(j.pub, j.ts, j.sig, j.data, j.dlen, tx_pkt_, sizeof(tx_pkt_));
++    char none[2];
++    MeshPacket mp;
++    meshcore_parse(tx_pkt_, len, nullptr, 0, mp, none, sizeof(none));
++    advert_ = Advert::Idle;
++    chat.add(ChatLog::Kind::Own, -1, mp.id, time_text(), "", "Announced as " + mesh_.name + " (" + mesh_.pubkey.substr(0, 8) + ")");
++    seen_.first(mp.id);
++    out_.push(tx_pkt_, len, mp.id, chTimeNow());
++}
++
++void LoraRxView::on_frame_sync() {
++    if (first_run_) {
++        first_run_ = false;
++        info("Welcome! Set your name and frequency in Setup.");
++        open_setup();
++        return;
++    }
++    if (advert_ == Advert::Startup) {
++        const systime_t up = chTimeNow() - opened_;
++        rtc::RTC now;
++        rtc_time::now(now);
++        const bool clock_ok = clock_learned_ || now.year() >= 2025;
++        if (state_ == State::Rx && ((clock_ok && up >= MS2ST(ADVERT_START_DELAY_MS)) || up >= MS2ST(ADVERT_CLOCK_WAIT_MS)))
++            begin_advert();
++    } else if (advert_ == Advert::Signing && chThdTerminated(signer_)) {
++        chThdWait(signer_);  // frees its stack
++        signer_ = nullptr;
++        advert_ = Advert::Ready;
++        update_header();
++    }
++    if (advert_ == Advert::Ready) finish_advert();
++    if (state_ == State::Rx && !setup_open_) {
++        uint32_t id;
++        const int len = out_.pop(chTimeNow(), tx_pkt_, id);
++        if (len) queue_packet(len, id);
++    }
++    if (state_ == State::Tx && chTimeNow() - tx_started_ >= tx_timeout_) {
++        info("Sending did not finish: back to receiving.");
++        start_rx();
++    } else if (state_ == State::Waiting && chTimeNow() - wait_since_ >= MS2ST(LBT_MAX_WAIT_MS + 1000)) {
++        start_tx();  // no level report came: send anyway
++    }
++}
++
++// ---------------------------------------------------------------- receiving
++
+ void LoraRxView::apply_gain() {
+     // total gain T = LNA + VGA: VGA goes down first (30 -> 14 dB), then LNA (32 -> 0, 8 dB steps)
+     int t = gain_db();
+@@ -200,17 +837,24 @@ void LoraRxView::apply_gain() {
+     if (lna > 32) lna = 32;
+     int vga = t - lna;
+     if (vga > 30) vga = 30;
+-    field_rf_amp.set_value(0);
+-    field_lna.set_value(lna);
+-    field_vga.set_value(vga & ~1);
++    lna_ = lna;
++    vga_ = vga & ~1;
++    receiver_model.set_rf_amp(false);
++    receiver_model.set_lna(lna_);
++    receiver_model.set_vga(vga_);
+ }
+ 
+ void LoraRxView::on_level(const LoraLevelMessage& m) {
++    if (state_ == State::Tx) return;  // a report from before the switch
++    busy_ = m.busy;
++    if (state_ == State::Waiting) {
++        if (!m.busy || chTimeNow() - wait_since_ >= MS2ST(LBT_MAX_WAIT_MS)) start_tx();
++        return;
++    }
+     if (m.overruns != overruns) {
+         overruns = m.overruns;
+-        update_status();
++        update_header();
+     }
+-    if (!agc_on) return;
+     if (m.overload) {
+         // sustained in-channel clipping: -12 dB at once, again after each 16 ms until it stops
+         if (gain_idx < GAIN_STEPS - 1) {
+@@ -223,7 +867,6 @@ void LoraRxView::on_level(const LoraLevelMessage& m) {
+             gain_idx += 3;
+             if (gain_idx > GAIN_STEPS - 1) gain_idx = GAIN_STEPS - 1;
+             apply_gain();
+-            update_status();
+         }
+         quiet_reports = 0;
+         return;
+@@ -247,7 +890,6 @@ void LoraRxView::on_level(const LoraLevelMessage& m) {
+             gain_idx--;
+             quiet_reports = 0;
+             apply_gain();
+-            update_status();
+         }
+     } else {
+         quiet_reports = 0;
+@@ -260,173 +902,73 @@ void LoraRxView::restore_gain() {
+     gain_before_packet = -1;
+     quiet_reports = 0;
+     apply_gain();
+-    update_status();
+ }
+ 
+-// Three steps that never share the stack: the M0 stack is small, decryption needs ~800 bytes
+-// and the log file (FatFS object with its sector buffer) ~600.
++// Steps that never share the stack: the M0 stack is small, decryption needs ~800 bytes and
++// the log file (FatFS object with its sector buffer) ~600.
+ void LoraRxView::on_packet(const LoraPacketMessage& m) {
+-    const bool crc_ok = m.has_crc && m.crc_ok;
+-    if (agc_on) restore_gain();  // the packet that lowered the gain is over
+-    count_all++;
+-    if (crc_ok) count_ok++;
+-    update_status();
+-
+-    if (!crc_ok) {
+-        strcpy(title_, "bad CRC");
+-        text_[0] = 0;
+-        kind_ = MessageList::Kind::BadCrc;
+-    } else if (meshcore_decode(m.data, m.length, channels, nchannels, title_, sizeof(title_), text_, sizeof(text_))) {
+-        kind_ = MessageList::Kind::Channel;
++    if (state_ == State::Tx) return;
++    restore_gain();  // the packet that lowered the gain is over
++    if (m.has_crc && m.crc_ok) {
++        count_ok++;
++        last_snr_ = m.snr_db > 20 ? 20 : m.snr_db;
++        add_cfo(m.cfo_hz);
++        parse_packet(m);
++        const bool fresh = seen_.first(mp_.id);
++        show_packet(last_snr_, fresh);
++        if (fresh && mesh_.relay && !setup_open_) relay(m);
+     } else {
+-        kind_ = strncmp(title_, "advert", 6) == 0 ? MessageList::Kind::Advert : MessageList::Kind::Other;
++        mp_ = MeshPacket{};
++        strcpy(text_, "bad CRC");
+     }
+-    snr_db_ = m.snr_db;
+-    if (m.snr_db > 20)
+-        strcpy(snr_, ">20dB");
+-    else {
+-        Buf<8> b;
+-        b.str(m.snr_db > 0 ? "+" : "").num(m.snr_db).str("dB");
+-        strcpy(snr_, b.s);
++    if (mesh_.log) log_packet(m);
++    update_header();
++}
++
++void LoraRxView::parse_packet(const LoraPacketMessage& m) {
++    meshcore_parse(m.data, m.length, channels, nchannels, mp_, text_, sizeof(text_));
++}
++
++void LoraRxView::show_packet(int8_t snr, bool fresh) {
++    if (mp_.type != 5 || mp_.channel < 0) return;
++    if (chat.mark_own(mp_.id, true) || !fresh) return;  // our message repeated, or shown already
++    learn_clock(mp_.ts);
++    // "name: message" -> bubble with the name above it
++    std::string t = text_, name = "?";
++    const auto colon = t.find(": ");
++    if (colon != std::string::npos && colon < 32) {
++        name = t.substr(0, colon);
++        t.erase(0, colon + 2);
+     }
+-    show_packet();
+-    log_packet(m);
++    std::string details = time_text() + "  " + num(snr) + "dB";
++    if (mp_.hops) details += "  " + num(mp_.hops) + (mp_.hops == 1 ? " hop" : " hops");
++    chat.add(ChatLog::Kind::Msg, mp_.channel, mp_.id, name, details, t);
++    if (mp_.channel != channel_ && unread_[mp_.channel] < 99) unread_[mp_.channel]++;
+ }
+ 
+-void LoraRxView::show_packet() {
+-    rtc::RTC now;
+-    rtc_time::now(now);
+-    messages.add(to_string_datetime(now, HMS).c_str(), snr_, snr_db_, kind_, title_, text_);
++void LoraRxView::relay(const LoraPacketMessage& m) {
++    uint8_t self[3];  // our hash, as long as the path needs (1..3 bytes)
++    if (persistent_memory::config_tx_disabled() || !from_hex(mesh_.pubkey.substr(0, 6), self, 3)) return;
++    rng_ = rng_ * 1103515245u + 12345u + chTimeNow();
++    uint32_t delay;
++    const int n = meshcore_relay(m.data, m.length, self, rng_ >> 8, tx_pkt_, delay);
++    if (n && out_.push(tx_pkt_, n, mp_.id, chTimeNow() + delay)) relayed_++;
+ }
+ 
+ void LoraRxView::log_packet(const LoraPacketMessage& m) {
+-    // date, CRC, SNR, CFO, gain, decoded text, then the raw packet in hex
++    // date, CRC, SNR, CFO, gain, kind, text, then the raw packet in hex
+     rtc::RTC now;
+     rtc_time::now(now);
+     ensure_directory(u"/LOGS");
+     File f;
+     if (f.append(u"/LOGS/LORA_RX.TXT")) return;  // Optional<Error>: error
+-    Buf<240> lg;
+-    lg.str(to_string_datetime(now).c_str()).str(m.has_crc && m.crc_ok ? " ok SNR " : " CRC SNR ").str(snr_);
+-    lg.str(" ").num(m.cfo_hz).str("Hz G").num(field_lna.value() + field_vga.value()).str(" ").str(title_);
+-    if (text_[0]) lg.str(" | ").str(text_);
+-    f.write_line(std::string{lg.s});
+-    std::string hex;
+-    static const char hd[] = "0123456789abcdef";
+-    for (int i = 0; i < m.length; i++) {
+-        hex += hd[m.data[i] >> 4];
+-        hex += hd[m.data[i] & 15];
+-    }
+-    f.write_line(hex);
+-}
+-
+-void MessageList::add(const char* time, const char* snr, int snr_db, Kind kind, const char* title, const char* text) {
+-    newest_ = (newest_ + 1) % MAX_ENTRIES;
+-    Entry& e = entries_[newest_];
+-    strncpy(e.time, time, sizeof(e.time) - 1);
+-    e.time[sizeof(e.time) - 1] = 0;
+-    strncpy(e.snr, snr, sizeof(e.snr) - 1);
+-    e.snr[sizeof(e.snr) - 1] = 0;
+-    e.snr_db = (int8_t)snr_db;
+-    e.kind = kind;
+-    strncpy(e.title, title, sizeof(e.title) - 1);
+-    e.title[sizeof(e.title) - 1] = 0;
+-    strncpy(e.text, text, sizeof(e.text) - 1);
+-    e.text[sizeof(e.text) - 1] = 0;
+-    if (count_ < MAX_ENTRIES) count_++;
+-    set_dirty();
+-}
+-
+-void MessageList::paint(Painter& painter) {
+-    const Rect r = screen_rect();
+-    const Color bg = Theme::getInstance()->bg_darkest->background;
+-    painter.fill_rectangle(r, bg);
+-    const auto& small = ui::font::fixed_5x8;
+-    const auto& big = ui::font::fixed_8x16;
+-    const int small_h = small.line_height();
+-    const int big_h = big.line_height();
+-    const int cols = r.width() / big.char_width();
+-    int y = r.top();
+-
+-    for (int k = 0; k < count_; k++) {
+-        const Entry& e = entries_[(newest_ - k + MAX_ENTRIES) % MAX_ENTRIES];
+-        if (y + small_h > r.bottom()) break;
+-
+-        // metadata: time (grey), SNR (green / yellow / orange), title (by kind)
+-        int x = r.left();
+-        if (e.time[0]) {
+-            x += painter.draw_string({x, y}, small, Color::grey(), bg, e.time);
+-            x += small.char_width();
+-        }
+-        if (e.snr[0]) {
+-            const Color c = e.snr_db >= 5 ? Color::green() : e.snr_db >= -3 ? Color::yellow()
+-                                                                            : Color::orange();
+-            x += painter.draw_string({x, y}, small, c, bg, e.snr);
+-            x += small.char_width();
+-        }
+-        // (if chain rather than switch: no lookup table in a shared section)
+-        Color title_color = Color::light_grey();
+-        if (e.kind == Kind::Channel)
+-            title_color = Color::cyan();
+-        else if (e.kind == Kind::Advert)
+-            title_color = Color::magenta();
+-        else if (e.kind == Kind::Other)
+-            title_color = Color::grey();
+-        else if (e.kind == Kind::BadCrc)
+-            title_color = Color::red();
+-        painter.draw_string({x, y}, small, title_color, bg, e.title);
+-        y += small_h + 1;
+-
+-        // word-wrapped text; for channel messages "sender:" in yellow
+-        int sender_len = 0;
+-        if (e.kind == Kind::Channel) {
+-            for (int i = 0; e.text[i] && i < 40; i++)
+-                if (e.text[i] == ':' && e.text[i + 1] == ' ') {
+-                    sender_len = i + 1;
+-                    break;
+-                }
+-        }
+-        const char* p = e.text;
+-        while (*p) {
+-            if (y + big_h > r.bottom()) return;
+-            int n = (int)strlen(p);
+-            if (n > cols) {
+-                n = cols;
+-                for (int i = cols; i > cols / 2; i--)
+-                    if (p[i] == ' ') {
+-                        n = i;
+-                        break;
+-                    }
+-            }
+-            const int offset = p - e.text;
+-            int head = sender_len - offset;
+-            head = head < 0 ? 0 : (head > n ? n : head);
+-            int tx = r.left();
+-            if (head) tx += painter.draw_string({tx, y}, big, Color::yellow(), bg, std::string_view{p, (size_t)head});
+-            if (n > head) painter.draw_string({tx, y}, big, Color::white(), bg, std::string_view{p + head, (size_t)(n - head)});
+-            y += big_h;
+-            p += n;
+-            while (*p == ' ') p++;
+-        }
+-        y += 3;
+-    }
+-}
+-
+-void MessageList::getAccessibilityText(std::string& result) {
+-    result = "";
+-    if (newest_ < 0) return;
+-    const Entry& e = entries_[newest_];
+-    result = e.time;
+-    result += " ";
+-    result += e.snr;
+-    result += " ";
+-    result += e.title;
+-    result += " | ";
+-    result += e.text;
+-}
+-
+-void MessageList::getWidgetName(std::string& result) {
+-    result = "MessageList";
++    std::string line = to_string_datetime(now) + (m.has_crc && m.crc_ok ? " ok SNR " : " CRC SNR ") + num(m.snr_db) +
++                       "dB " + num(m.cfo_hz) + "Hz G" + num(lna_ + vga_) + " type " + num(mp_.type) + " hops " + num(mp_.hops);
++    if (mp_.channel >= 0) line += std::string{" "} + channels[mp_.channel].name;
++    if (text_[0]) line += std::string{" | "} + text_;
++    f.write_line(line);
++    to_hex(m.data, m.length, line);
++    f.write_line(line);
+ }
+ 
+ }  // namespace ui::external_app::lora_rx
+diff --git a/firmware/application/external/lora_rx/ui_lora_rx.hpp b/firmware/application/external/lora_rx/ui_lora_rx.hpp
+index fda5af7..65624a2 100644
+--- a/firmware/application/external/lora_rx/ui_lora_rx.hpp
++++ b/firmware/application/external/lora_rx/ui_lora_rx.hpp
+@@ -1,5 +1,11 @@
+ /*
+- * LoRa RX - MeshCore receiver (EU narrow: 869.618 MHz, BW 62.5 kHz, SF8, CR 4/8).
++ * MeshCore - group channel chat over LoRa (BW 62.5 kHz, SF7: the US/Canada preset).
++ *
++ * Chat screen: channel button (channel list, unread counts, add #channel), RX/TX state and
++ * signal, a status line (frequency, packets, what the radio is doing), the conversation as
++ * bubbles (encoder or touch drag scrolls it), Write and Setup buttons. Packet log:
++ * /LOGS/LORA_RX.TXT. The MeshCore protocol and the crypto are in the firmware (meshcore.hpp,
++ * mesh_crypto.hpp): the app and its baseband image share the 40 KB m4_code region.
+  *
+  * This file is part of PortaPack.
+  *
+@@ -15,8 +21,9 @@
+ #include "ui.hpp"
+ #include "ui_navigation.hpp"
+ #include "ui_receiver.hpp"
+-#include "ui_spectrum.hpp"
+ #include "ui_freq_field.hpp"
++#include "ui_menu.hpp"
++#include "ui_rssi.hpp"
+ #include "ui_widget.hpp"
+ #include "app_settings.hpp"
+ #include "radio_state.hpp"
+@@ -25,37 +32,135 @@
+ 
+ #include "meshcore.hpp"
+ 
++#include <string>
++
+ namespace ui::external_app::lora_rx {
+ 
+-// Received messages, newest first: a metadata line in the small font, then the wrapped text.
+-class MessageList : public Widget {
++using meshcore::Channel;
++using meshcore::MeshPacket;
++
++// The conversation as bubbles: others on the left (name, time, signal above), own messages on
++// the right (time and status above), notes centred in small grey text. Shows the selected
++// channel; scrolled in pixels from the newest message.
++class ChatLog : public Widget {
+    public:
+-    explicit MessageList(Rect parent_rect)
++    enum class Kind : uint8_t { Msg,
++                                Own,
++                                Info };
++    explicit ChatLog(Rect parent_rect)
+         : Widget{parent_rect} {}
+-    enum class Kind : uint8_t { Info,
+-                                Channel,
+-                                Advert,
+-                                Other,
+-                                BadCrc };
+-    // time and snr may be empty (info lines); text may be empty
+-    void add(const char* time, const char* snr, int snr_db, Kind kind, const char* title, const char* text);
++    // Msg: meta = sender name, details = "12:03  +5dB  1 hop"; Own: meta = time; channel -1: all
++    void add(Kind kind, int8_t channel, uint32_t id, const std::string& meta, const std::string& details, const std::string& text);
++    // an own message: sent (heard 0) or heard again from a repeater (+1); false if not ours
++    bool mark_own(uint32_t id, bool repeat);
++    void set_channel(int8_t channel);
++    bool scroll_by(int px);
+     void paint(Painter& painter) override;
++    bool on_touch(const TouchEvent event) override;
+     void getAccessibilityText(std::string& result) override;
+     void getWidgetName(std::string& result) override;
+ 
+    private:
+-    static constexpr int MAX_ENTRIES = 8;
+     struct Entry {
+-        char time[10];
+-        char snr[8];
+-        int8_t snr_db;
+-        Kind kind;
+-        char title[48];
+-        char text[160];
++        Kind kind{Kind::Info};
++        int8_t channel{-1};
++        bool sent{false};
++        uint8_t heard{0};
++        uint8_t name_len{0};
++        uint32_t id{0};
++        std::string meta{};  // name + details (Msg), time (Own)
++        std::string text{};
++    };
++    static constexpr int MAX_ENTRIES = 32;
++    Entry ring_[MAX_ENTRIES]{};
++    int newest_{-1}, count_{0};
++    int8_t channel_{0};
++    int scroll_{0};  // px back from the newest
++    int touch_y_{0};
++
++    const Entry& at(int k) const { return ring_[(newest_ - k + MAX_ENTRIES) % MAX_ENTRIES]; }  // k = 0: newest
++    bool visible(const Entry& e) const { return e.channel < 0 || e.channel == channel_; }
++    int height_of(const Entry& e) const;
++    int max_scroll() const;
++    void own_meta(const Entry& e, std::string& out) const;
++    void draw_entry(Painter& painter, const Entry& e, int y, const Rect& clip) const;
++};
++
++struct MeshSettings {
++    std::string name{"PortaPack"};
++    std::string channel{"Public"};
++    uint8_t tx_gain{30};  // dB (0..47)
++    bool tx_amp{false};
++    bool auto_fix{true};      // TX frequency follows the offset measured on received packets
++    bool log{true};           // packets to /LOGS/LORA_RX.TXT
++    bool advert_start{true};  // announce this node (flood advert) once the app has started
++    bool relay{false};        // repeat other nodes' packets, as a MeshCore repeater does
++    std::string identity{};   // Ed25519 seed, hex (made at the first announce; meshcore_id.ini)
++    std::string pubkey{};     // its public key, hex
++    uint32_t advert_ts{0};    // timestamp of the last advert: each one must be newer
++    bool advert_now{false};   // "Announce" pressed in the setup screen
++};
++
++class MeshSettingsView : public View {
++   public:
++    MeshSettingsView(NavigationView& nav, MeshSettings& settings, int32_t fix_hz, int fix_packets);
++    std::string title() const override { return "Setup"; };
++    void focus() override { button_save.focus(); }
++
++   private:
++    NavigationView& nav_;  // first: the frequency field below takes it
++    MeshSettings& settings_;
++    std::string name_;
++    void save();
++
++    Labels labels{
++        {{8, 8}, "Name", Theme::getInstance()->fg_light->foreground},
++        {{8, 44}, "Frequency", Theme::getInstance()->fg_light->foreground},
++        {{176, 44}, "MHz", Theme::getInstance()->fg_light->foreground},
++        {{88, 62}, "SF7 BW62.5k", Theme::getInstance()->fg_medium->foreground},
++        {{8, 92}, "TX power", Theme::getInstance()->fg_light->foreground},
++        {{104, 92}, "dB", Theme::getInstance()->fg_light->foreground},
+     };
+-    Entry entries_[MAX_ENTRIES]{};
+-    int count_{0};
+-    int newest_{-1};
++    Button button_name{{80, 2, 152, 28}, ""};
++    RxFrequencyField field_frequency{{88, 44}, nav_};
++    NumberField field_tx_gain{{80, 92}, 2, {0, 47}, 1, ' '};
++    Checkbox check_tx_amp{{136, 88}, 3, "Amp"};
++    Checkbox check_auto_fix{{8, 116}, 16, "Auto TX freq fix"};
++    Text text_fix{{48, 140, 184, 16}, ""};
++    Checkbox check_advert{{8, 158}, 17, "Announce at start"};
++    Checkbox check_relay{{8, 184}, 23, "Relay (act as repeater)"};
++    Checkbox check_log{{8, 210}, 17, "Log packets to SD"};
++    Text text_id{{8, 238, 224, 16}, ""};
++    Button button_advert{{8, 262, 108, 32}, "Announce"};
++    Button button_save{{124, 262, 108, 32}, "Save"};
++};
++
++class LoraRxView;
++
++// Channel list: unread counts, the current one highlighted, "Add #channel" at the end.
++class ChannelPickerView : public View {
++   public:
++    ChannelPickerView(NavigationView& nav, LoraRxView& main);
++    std::string title() const override { return "Channels"; };
++    void focus() override { menu.focus(); }
++
++   private:
++    NavigationView& nav_;
++    LoraRxView& main_;
++    std::string new_name_{};
++    MenuView menu{};
++    void fill();
++};
++
++// Work for the signer thread (heap): in seed, pub (if have_pub), ts, app data; out pub, sig.
++struct AdvertJob {
++    uint8_t seed[32];
++    uint8_t pub[32];
++    bool have_pub;
++    uint32_t ts;
++    uint8_t data[meshcore::MESHCORE_ADVERT_DATA];
++    int dlen;
++    uint8_t sig[64];
+ };
+ 
+ class LoraRxView : public View {
+@@ -66,64 +171,138 @@ class LoraRxView : public View {
+     LoraRxView& operator=(const LoraRxView&) = delete;
+ 
+     void focus() override;
+-    void set_parent_rect(const Rect new_parent_rect) override;
+-    std::string title() const override { return "MeshCore RX"; };
++    bool on_encoder(const EncoderEvent delta) override;  // scrolls the conversation
++    std::string title() const override { return "MeshCore"; };
+ 
+    private:
++    friend class ChannelPickerView;
++
+     NavigationView& nav_;
+     RxRadioState radio_state_{};
+-    app_settings::SettingsManager settings_{"rx_lora", app_settings::Mode::RX};
++    MeshSettings mesh_{};
++    app_settings::SettingsManager settings_{
++        "rx_lora",
++        app_settings::Mode::RX,
++        {
++            {"name"sv, &mesh_.name},
++            {"channel"sv, &mesh_.channel},
++            {"tx_gain"sv, &mesh_.tx_gain},
++            {"tx_amp"sv, &mesh_.tx_amp},
++            {"auto_fix"sv, &mesh_.auto_fix},
++            {"log"sv, &mesh_.log},
++            {"advert_start"sv, &mesh_.advert_start},
++            {"relay"sv, &mesh_.relay},
++        }};
+ 
+     static constexpr int MAX_CHANNELS = 16;  // Public + 15 from CHANNELS.TXT
+     Channel channels[MAX_CHANNELS]{};
+     int nchannels{0};
+-    int channels_ignored{0};  // lines beyond MAX_CHANNELS
+-    uint32_t count_all{0}, count_ok{0};
++    int channel_{0};
++    uint8_t unread_[MAX_CHANNELS]{};
++    rf::Frequency rx_freq_{0};
++    uint32_t count_ok{0};
++    int8_t last_snr_{0};
++    bool first_run_{false};
++
+     // last packet, decoded (members: kept off the small M0 stack)
+-    char title_[48]{};
+-    char text_[160]{};
+-    char snr_[8]{};
+-    int8_t snr_db_{0};
+-    MessageList::Kind kind_{MessageList::Kind::Info};
++    char text_[200]{};
++    MeshPacket mp_{};
++
++    // packets heard or sent lately: repeats (through repeaters) aren't shown or relayed again
++    meshcore::SeenIds seen_{};
++    // waiting for the radio: own messages, announces, relays
++    meshcore::OutQueue out_{};
++    uint32_t relayed_{0};
++    uint32_t rng_{0};
++    bool setup_open_{false};
++
++    // clock: from received messages when the RTC isn't set (exact) or is local time (whole 15 min)
++    bool clock_learned_{false};
++    int32_t clock_offset_{0};
++
++    // TX frequency correction: mean carrier offset of the last received packets
++    static constexpr int CFO_N = 8;
++    int16_t cfo_[CFO_N]{};
++    int cfo_count_{0}, cfo_next_{0};
++
++    // sending
++    enum class State : uint8_t { Rx,
++                                 Waiting,
++                                 Tx };
++    State state_{State::Rx};
++    std::string draft_{};
++    uint8_t tx_pkt_[meshcore::MESHCORE_MAX_PACKET]{};
++    uint8_t tx_sym_[496]{};
++    int tx_nsym_{0};
++    uint32_t tx_id_{0};
++    systime_t wait_since_{0}, tx_started_{0}, tx_timeout_{0}, opened_{0};
++    bool busy_{false};  // the decoder is receiving a packet
++
++    // announcing: the Ed25519 signature (and the first key) take a second on the M0, in a
++    // thread of their own with its own stack
++    enum class Advert : uint8_t { Idle,
++                                  Startup,  // announce once the clock is known (or after a minute)
++                                  Signing,
++                                  Ready };  // signed, waiting for the radio
++    Advert advert_{Advert::Idle};
++    AdvertJob* job_{nullptr};
++    Thread* signer_{nullptr};
++
++    // header styles (members: the theme is only known at run time)
++    Style style_rx_{ui::font::fixed_8x16, Color::dark_green(), Color::white()};
++    Style style_tx_{ui::font::fixed_8x16, Color::red(), Color::white()};
++    Style style_wait_{ui::font::fixed_8x16, Color::dark_yellow(), Color::black()};
++    Style style_status_{ui::font::fixed_5x8, Theme::getInstance()->bg_darkest->background, Color::grey()};
++    Style style_status_hot_{ui::font::fixed_5x8, Theme::getInstance()->bg_darkest->background, Color::yellow()};
+ 
+     void load_channels();
++    void select_channel(int i);
++    bool add_channel(std::string name);
++    void update_header();
++    void open_setup();
++    void info(const std::string& text);
++    __attribute__((noinline)) void send(const std::string& text);
++    bool queue_packet(int len, uint32_t id);
++    void start_tx();
++    void start_rx();
++    void start_receiver();
++    void begin_advert();
++    void finish_advert();
++    void identity_store(bool save);  // /SETTINGS/meshcore_id.ini, written at once
+     void on_packet(const LoraPacketMessage& m);
+-    __attribute__((noinline)) void show_packet();
++    __attribute__((noinline)) void parse_packet(const LoraPacketMessage& m);
++    void show_packet(int8_t snr, bool fresh);
++    void relay(const LoraPacketMessage& m);
+     __attribute__((noinline)) void log_packet(const LoraPacketMessage& m);
+-    void update_status();
+     void on_level(const LoraLevelMessage& m);
+-    void apply_gain();
++    void on_frame_sync();
++    void add_cfo(int16_t hz);
++    int32_t cfo_fix() const;
++    uint32_t now_unix() const;
++    std::string time_text() const;
++    void learn_clock(uint32_t ts);
+ 
+     // AGC: gain_idx 0 = maximum gain (LNA 32 + VGA 30 dB), each step -4 dB
+     static constexpr int GAIN_STEPS = 16;
+-    bool agc_on{true};
+     int gain_idx{0};
+     int quiet_reports{0};
+-    // gain before a packet made the ADC clip: restored as soon as that packet is over
+     int gain_before_packet{-1};
+-    bool packet_seen{false};  // the decoder became busy since that gain drop
++    bool packet_seen{false};
+     uint8_t preambles_at_drop{0};
+     int reports_since_drop{0};
+-    void restore_gain();
+     uint8_t overruns{0};
++    int lna_{32}, vga_{30};
+     int gain_db() const { return 62 - 4 * gain_idx; }
++    void apply_gain();
++    void restore_gain();
+ 
+-    Labels labels{
+-        {{UI_POS_X(0), UI_POS_Y(0)}, "LNA:   VGA:   AMP:", Theme::getInstance()->fg_light->foreground},
+-        {{UI_POS_X(16), UI_POS_Y(1)}, "SF8 62.5k 4/8", Theme::getInstance()->fg_light->foreground},
+-    };
+-    LNAGainField field_lna{{UI_POS_X(4), UI_POS_Y(0)}};
+-    VGAGainField field_vga{{UI_POS_X(11), UI_POS_Y(0)}};
+-    RFAmpField field_rf_amp{{UI_POS_X(18), UI_POS_Y(0)}};
+-    RSSI rssi{{UI_POS_X(21), 0, UI_POS_WIDTH_REMAINING(21), 4}};
+-
+-    RxFrequencyField field_frequency{{UI_POS_X(0), UI_POS_Y(1)}, nav_};
+-    OptionsField field_agc{{UI_POS_X(12), UI_POS_Y(1)}, 3, {{"AGC", 1}, {"Man", 0}}};
+-    Text text_status{{UI_POS_X(0), UI_POS_Y(2), UI_POS_MAXWIDTH, 16}, ""};
+-    MessageList messages{{0, UI_POS_Y(3), UI_POS_MAXWIDTH, UI_POS_HEIGHT_REMAINING(4)}};
+-    // channel waterfall in the bottom quarter (heap: created once the baseband runs)
+-    spectrum::WaterfallView* waterfall{nullptr};
+-    void layout(Rect r);
++    Button button_channel{{0, 0, 152, 28}, ""};
++    Text text_rxtx{{160, 2, 76, 16}, ""};
++    RSSI rssi{{160, 20, 76, 6}};
++    Text text_status{{2, 31, 236, 8}, ""};
++    ChatLog chat{{0, 42, 240, 220}};
++    NewButton button_write{{0, 266, 176, 38}, "Write", &bitmap_icon_notepad};
++    NewButton button_setup{{180, 266, 60, 38}, "", &bitmap_icon_setup};
+ 
+     MessageHandlerRegistration message_handler_packet{
+         Message::ID::LoraPacket,
+@@ -135,6 +314,16 @@ class LoraRxView : public View {
+         [this](const Message* const p) {
+             this->on_level(*static_cast<const LoraLevelMessage*>(p));
+         }};
++    MessageHandlerRegistration message_handler_tx_progress{
++        Message::ID::TXProgress,
++        [this](Message* const p) {
++            if (static_cast<const TXProgressMessage*>(p)->done) this->start_rx();
++        }};
++    MessageHandlerRegistration message_handler_frame_sync{
++        Message::ID::DisplayFrameSync,
++        [this](const Message* const) {
++            this->on_frame_sync();
++        }};
+ };
+ 
+ }  // namespace ui::external_app::lora_rx
+diff --git a/firmware/application/mesh_crypto.cpp b/firmware/application/mesh_crypto.cpp
+new file mode 100644
+index 0000000..cd7eb12
+--- /dev/null
++++ b/firmware/application/mesh_crypto.cpp
+@@ -0,0 +1,577 @@
++/*
++ * Small crypto for the MeshCore app (see mesh_crypto.hpp). The tables are generated from their
++ * definitions (simtest/gen/gen_consts.py); the Ed25519 arithmetic follows TweetNaCl (public domain).
++ *
++ * This file is part of PortaPack.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ */
++
++#include "mesh_crypto.hpp"
++
++#include <cstring>
++
++namespace mesh_crypto {
++
++namespace {
++
++const uint32_t K256[64] = {
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
++const uint32_t H256[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
++
++const uint64_t K512[80] = {
++    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
++    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
++    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
++    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
++    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
++    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
++    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
++    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
++    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
++    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
++    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
++    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
++    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
++    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
++    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
++    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
++    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
++    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
++    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
++    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL,
++};
++const uint64_t H512[8] = {
++    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
++    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
++};
++const uint8_t SBOX[256] = {
++    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
++    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
++    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
++    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
++    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
++    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
++    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
++    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
++    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
++    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
++    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
++    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
++    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
++    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
++    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
++    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
++};
++const uint8_t INV_SBOX[256] = {
++    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
++    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
++    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
++    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
++    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
++    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
++    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
++    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
++    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
++    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
++    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
++    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
++    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
++    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
++    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
++    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
++};
++// Ed25519: 2d, base point (x, y), group order L; little-endian
++const uint8_t ED_D2[32] = {
++    0x59, 0xf1, 0xb2, 0x26, 0x94, 0x9b, 0xd6, 0xeb, 0x56, 0xb1, 0x83, 0x82, 0x9a, 0x14, 0xe0, 0x00,
++    0x30, 0xd1, 0xf3, 0xee, 0xf2, 0x80, 0x8e, 0x19, 0xe7, 0xfc, 0xdf, 0x56, 0xdc, 0xd9, 0x06, 0x24,
++};
++const uint8_t ED_BX[32] = {
++    0x1a, 0xd5, 0x25, 0x8f, 0x60, 0x2d, 0x56, 0xc9, 0xb2, 0xa7, 0x25, 0x95, 0x60, 0xc7, 0x2c, 0x69,
++    0x5c, 0xdc, 0xd6, 0xfd, 0x31, 0xe2, 0xa4, 0xc0, 0xfe, 0x53, 0x6e, 0xcd, 0xd3, 0x36, 0x69, 0x21,
++};
++const uint8_t ED_BY[32] = {
++    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
++    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
++};
++const uint8_t ED_L[32] = {
++    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
++};
++
++inline uint32_t ror32(uint32_t x, int n) {
++    return (x >> n) | (x << (32 - n));
++}
++inline uint64_t ror64(uint64_t x, int n) {
++    return (x >> n) | (x << (64 - n));
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------- SHA-256
++
++Sha256::Sha256() {
++    memcpy(h_, H256, sizeof(h_));
++}
++
++void Sha256::block() {
++    uint32_t w[64];
++    for (int i = 0; i < 16; i++) w[i] = (uint32_t)blk_[4 * i] << 24 | blk_[4 * i + 1] << 16 | blk_[4 * i + 2] << 8 | blk_[4 * i + 3];
++    for (int i = 16; i < 64; i++) {
++        const uint32_t s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
++        const uint32_t s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
++        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++    }
++    uint32_t a[8];
++    memcpy(a, h_, sizeof(a));
++    for (int i = 0; i < 64; i++) {
++        const uint32_t t1 = a[7] + (ror32(a[4], 6) ^ ror32(a[4], 11) ^ ror32(a[4], 25)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) + K256[i] + w[i];
++        const uint32_t t2 = (ror32(a[0], 2) ^ ror32(a[0], 13) ^ ror32(a[0], 22)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
++        for (int j = 7; j > 0; j--) a[j] = a[j - 1];
++        a[4] += t1;
++        a[0] = t1 + t2;
++    }
++    for (int i = 0; i < 8; i++) h_[i] += a[i];
++}
++
++void Sha256::update(const uint8_t* d, size_t len) {
++    for (size_t i = 0; i < len; i++) {
++        blk_[n_++] = d[i];
++        total_++;
++        if (n_ == 64) {
++            block();
++            n_ = 0;
++        }
++    }
++}
++
++void Sha256::final(uint8_t out[32]) {
++    const uint64_t bits = total_ * 8;
++    uint8_t pad = 0x80;
++    update(&pad, 1);
++    pad = 0;
++    while (n_ != 56) update(&pad, 1);
++    for (int i = 7; i >= 0; i--) {
++        const uint8_t b = bits >> (8 * i);
++        update(&b, 1);
++    }
++    for (int i = 0; i < 8; i++)
++        for (int j = 0; j < 4; j++) out[4 * i + j] = h_[i] >> (24 - 8 * j);
++}
++
++void sha256(const uint8_t* d, size_t len, uint8_t out[32]) {
++    Sha256 s;
++    s.update(d, len);
++    s.final(out);
++}
++
++void hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* msg, size_t len, uint8_t out[32]) {
++    // one pad buffer and one SHA context at a time (small stacks)
++    uint8_t pad[64];
++    for (int i = 0; i < 64; i++) pad[i] = ((size_t)i < key_len ? key[i] : 0) ^ 0x36;
++    {
++        Sha256 a;
++        a.update(pad, 64);
++        a.update(msg, len);
++        a.final(out);
++    }
++    for (int i = 0; i < 64; i++) pad[i] = ((size_t)i < key_len ? key[i] : 0) ^ 0x5c;
++    Sha256 b;
++    b.update(pad, 64);
++    b.update(out, 32);
++    b.final(out);
++}
++
++// ---------------------------------------------------------------- AES-128
++
++namespace {
++
++inline uint8_t xt(uint8_t x) {
++    return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
++}
++
++uint8_t gmul(uint8_t a, uint8_t b) {
++    uint8_t p = 0;
++    while (b) {
++        if (b & 1) p ^= a;
++        a = xt(a);
++        b >>= 1;
++    }
++    return p;
++}
++
++void expand_key(const uint8_t key[16], uint8_t rk[176]) {
++    memcpy(rk, key, 16);
++    uint8_t rcon = 1;
++    for (int i = 16; i < 176; i += 4) {
++        uint8_t t[4] = {rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1]};
++        if (i % 16 == 0) {
++            const uint8_t u = t[0];
++            t[0] = SBOX[t[1]] ^ rcon;
++            t[1] = SBOX[t[2]];
++            t[2] = SBOX[t[3]];
++            t[3] = SBOX[u];
++            rcon = xt(rcon);
++        }
++        for (int j = 0; j < 4; j++) rk[i + j] = rk[i - 16 + j] ^ t[j];
++    }
++}
++
++}  // namespace
++
++void aes128_ecb_encrypt(const uint8_t key[16], uint8_t* data, size_t len) {
++    uint8_t rk[176];
++    expand_key(key, rk);
++    for (size_t off = 0; off + 16 <= len; off += 16) {
++        uint8_t* s = data + off;
++        for (int j = 0; j < 16; j++) s[j] ^= rk[j];
++        for (int r = 1; r <= 10; r++) {
++            // SubBytes + ShiftRows (column-major state), MixColumns, AddRoundKey
++            uint8_t t[16];
++            for (int c = 0; c < 4; c++)
++                for (int row = 0; row < 4; row++) t[4 * c + row] = SBOX[s[4 * ((c + row) % 4) + row]];
++            if (r < 10) {
++                for (int c = 0; c < 4; c++) {
++                    uint8_t* m = t + 4 * c;
++                    const uint8_t a0 = m[0], a1 = m[1], a2 = m[2], a3 = m[3];
++                    m[0] = xt(a0) ^ (xt(a1) ^ a1) ^ a2 ^ a3;
++                    m[1] = a0 ^ xt(a1) ^ (xt(a2) ^ a2) ^ a3;
++                    m[2] = a0 ^ a1 ^ xt(a2) ^ (xt(a3) ^ a3);
++                    m[3] = (xt(a0) ^ a0) ^ a1 ^ a2 ^ xt(a3);
++                }
++            }
++            for (int j = 0; j < 16; j++) s[j] = t[j] ^ rk[16 * r + j];
++        }
++    }
++}
++
++void aes128_ecb_decrypt(const uint8_t key[16], uint8_t* data, size_t len) {
++    uint8_t rk[176];
++    expand_key(key, rk);
++    for (size_t off = 0; off + 16 <= len; off += 16) {
++        uint8_t* s = data + off;
++        for (int j = 0; j < 16; j++) s[j] ^= rk[160 + j];
++        for (int r = 9; r >= 0; r--) {
++            // InvShiftRows + InvSubBytes, AddRoundKey, InvMixColumns
++            uint8_t t[16];
++            for (int c = 0; c < 4; c++)
++                for (int row = 0; row < 4; row++) t[4 * ((c + row) % 4) + row] = s[4 * c + row];
++            for (int j = 0; j < 16; j++) s[j] = INV_SBOX[t[j]] ^ rk[16 * r + j];
++            if (r == 0) break;
++            for (int c = 0; c < 4; c++) {
++                uint8_t* m = s + 4 * c;
++                const uint8_t a0 = m[0], a1 = m[1], a2 = m[2], a3 = m[3];
++                m[0] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
++                m[1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
++                m[2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
++                m[3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
++            }
++        }
++    }
++}
++
++// ---------------------------------------------------------------- SHA-512
++
++Sha512::Sha512() {
++    memcpy(h_, H512, sizeof(h_));
++}
++
++void Sha512::block() {
++    uint64_t w[16];
++    for (int i = 0; i < 16; i++) {
++        uint64_t v = 0;
++        for (int j = 0; j < 8; j++) v = (v << 8) | blk_[8 * i + j];
++        w[i] = v;
++    }
++    uint64_t a[8];
++    memcpy(a, h_, sizeof(a));
++    for (int i = 0; i < 80; i++) {
++        if (i >= 16) {
++            const uint64_t x15 = w[(i + 1) & 15], x2 = w[(i + 14) & 15];
++            const uint64_t s0 = ror64(x15, 1) ^ ror64(x15, 8) ^ (x15 >> 7);
++            const uint64_t s1 = ror64(x2, 19) ^ ror64(x2, 61) ^ (x2 >> 6);
++            w[i & 15] += s0 + w[(i + 9) & 15] + s1;
++        }
++        const uint64_t t1 = a[7] + (ror64(a[4], 14) ^ ror64(a[4], 18) ^ ror64(a[4], 41)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) + K512[i] + w[i & 15];
++        const uint64_t t2 = (ror64(a[0], 28) ^ ror64(a[0], 34) ^ ror64(a[0], 39)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
++        for (int j = 7; j > 0; j--) a[j] = a[j - 1];
++        a[4] += t1;
++        a[0] = t1 + t2;
++    }
++    for (int i = 0; i < 8; i++) h_[i] += a[i];
++}
++
++void Sha512::update(const uint8_t* d, size_t len) {
++    for (size_t i = 0; i < len; i++) {
++        blk_[n_++] = d[i];
++        total_++;
++        if (n_ == 128) {
++            block();
++            n_ = 0;
++        }
++    }
++}
++
++void Sha512::final(uint8_t out[64]) {
++    const uint64_t bits = total_ * 8;
++    uint8_t pad = 0x80;
++    update(&pad, 1);
++    pad = 0;
++    while (n_ != 112) update(&pad, 1);
++    for (int i = 0; i < 8; i++) update(&pad, 1);  // high 64 bits of the length
++    for (int i = 7; i >= 0; i--) {
++        const uint8_t b = bits >> (8 * i);
++        update(&b, 1);
++    }
++    for (int i = 0; i < 8; i++)
++        for (int j = 0; j < 8; j++) out[8 * i + j] = h_[i] >> (56 - 8 * j);
++}
++
++// ---------------------------------------------------------------- Ed25519 (TweetNaCl arithmetic)
++
++namespace {
++
++using i64 = int64_t;
++typedef i64 gf[16];
++
++void unpack25519(gf o, const uint8_t* n) {
++    for (int i = 0; i < 16; i++) o[i] = n[2 * i] + ((i64)n[2 * i + 1] << 8);
++    o[15] &= 0x7fff;
++}
++
++void set25519(gf r, const gf a) {
++    for (int i = 0; i < 16; i++) r[i] = a[i];
++}
++
++void set_small(gf r, i64 v) {
++    for (int i = 0; i < 16; i++) r[i] = 0;
++    r[0] = v;
++}
++
++void car25519(gf o) {
++    for (int i = 0; i < 16; i++) {
++        o[i] += (i64)1 << 16;
++        const i64 c = o[i] >> 16;
++        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
++        o[i] -= c << 16;
++    }
++}
++
++void sel25519(gf p, gf q, int b) {
++    const i64 c = ~(i64)(b - 1);
++    for (int i = 0; i < 16; i++) {
++        const i64 t = c & (p[i] ^ q[i]);
++        p[i] ^= t;
++        q[i] ^= t;
++    }
++}
++
++void pack25519(uint8_t* o, const gf n) {
++    gf m, t;
++    for (int i = 0; i < 16; i++) t[i] = n[i];
++    car25519(t);
++    car25519(t);
++    car25519(t);
++    for (int j = 0; j < 2; j++) {
++        m[0] = t[0] - 0xffed;
++        for (int i = 1; i < 15; i++) {
++            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
++            m[i - 1] &= 0xffff;
++        }
++        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
++        const int b = (m[15] >> 16) & 1;
++        m[14] &= 0xffff;
++        sel25519(t, m, 1 - b);
++    }
++    for (int i = 0; i < 16; i++) {
++        o[2 * i] = t[i] & 0xff;
++        o[2 * i + 1] = t[i] >> 8;
++    }
++}
++
++uint8_t par25519(const gf a) {
++    uint8_t d[32];
++    pack25519(d, a);
++    return d[0] & 1;
++}
++
++void A(gf o, const gf a, const gf b) {
++    for (int i = 0; i < 16; i++) o[i] = a[i] + b[i];
++}
++
++void Z(gf o, const gf a, const gf b) {
++    for (int i = 0; i < 16; i++) o[i] = a[i] - b[i];
++}
++
++void M(gf o, const gf a, const gf b) {
++    i64 t[31];
++    for (int i = 0; i < 31; i++) t[i] = 0;
++    for (int i = 0; i < 16; i++)
++        for (int j = 0; j < 16; j++) t[i + j] += a[i] * b[j];
++    for (int i = 0; i < 15; i++) t[i] += 38 * t[i + 16];
++    for (int i = 0; i < 16; i++) o[i] = t[i];
++    car25519(o);
++    car25519(o);
++}
++
++void inv25519(gf o, const gf in) {
++    gf c;
++    set25519(c, in);
++    for (int a = 253; a >= 0; a--) {
++        M(c, c, c);
++        if (a != 2 && a != 4) M(c, c, in);
++    }
++    set25519(o, c);
++}
++
++// p += q (extended coordinates); d2 = 2d
++void add(gf p[4], gf q[4], const gf d2) {
++    gf a, b, c, d, t, e, f, g, h;
++    Z(a, p[1], p[0]);
++    Z(t, q[1], q[0]);
++    M(a, a, t);
++    A(b, p[0], p[1]);
++    A(t, q[0], q[1]);
++    M(b, b, t);
++    M(c, p[3], q[3]);
++    M(c, c, d2);
++    M(d, p[2], q[2]);
++    A(d, d, d);
++    Z(e, b, a);
++    Z(f, d, c);
++    A(g, d, c);
++    A(h, b, a);
++    M(p[0], e, f);
++    M(p[1], h, g);
++    M(p[2], g, f);
++    M(p[3], e, h);
++}
++
++void cswap(gf p[4], gf q[4], uint8_t b) {
++    for (int i = 0; i < 4; i++) sel25519(p[i], q[i], b);
++}
++
++void pack_point(uint8_t* r, gf p[4]) {
++    gf tx, ty, zi;
++    inv25519(zi, p[2]);
++    M(tx, p[0], zi);
++    M(ty, p[1], zi);
++    pack25519(r, ty);
++    r[31] ^= par25519(tx) << 7;
++}
++
++// p = s * B
++void scalarbase(gf p[4], const uint8_t* s) {
++    gf q[4], d2;
++    unpack25519(d2, ED_D2);
++    unpack25519(q[0], ED_BX);
++    unpack25519(q[1], ED_BY);
++    set_small(q[2], 1);
++    M(q[3], q[0], q[1]);
++    set_small(p[0], 0);
++    set_small(p[1], 1);
++    set_small(p[2], 1);
++    set_small(p[3], 0);
++    for (int i = 255; i >= 0; --i) {
++        const uint8_t b = (s[i / 8] >> (i & 7)) & 1;
++        cswap(p, q, b);
++        add(q, p, d2);
++        add(p, p, d2);
++        cswap(p, q, b);
++    }
++}
++
++void modL(uint8_t* r, i64 x[64]) {
++    i64 carry;
++    for (int i = 63; i >= 32; --i) {
++        carry = 0;
++        int j;
++        for (j = i - 32; j < i - 12; ++j) {
++            x[j] += carry - 16 * x[i] * (i64)ED_L[j - (i - 32)];
++            carry = (x[j] + 128) >> 8;
++            x[j] -= carry * 256;
++        }
++        x[j] += carry;
++        x[i] = 0;
++    }
++    carry = 0;
++    for (int j = 0; j < 32; j++) {
++        x[j] += carry - (x[31] >> 4) * (i64)ED_L[j];
++        carry = x[j] >> 8;
++        x[j] &= 255;
++    }
++    for (int j = 0; j < 32; j++) x[j] -= carry * (i64)ED_L[j];
++    for (int i = 0; i < 32; i++) {
++        x[i + 1] += x[i] >> 8;
++        r[i] = x[i] & 255;
++    }
++}
++
++void reduce(uint8_t* r) {
++    i64 x[64];
++    for (int i = 0; i < 64; i++) x[i] = r[i];
++    for (int i = 0; i < 64; i++) r[i] = 0;
++    modL(r, x);
++}
++
++void expand_seed(const uint8_t seed[32], uint8_t d[64]) {
++    Sha512 s;
++    s.update(seed, 32);
++    s.final(d);
++    d[0] &= 248;
++    d[31] &= 127;
++    d[31] |= 64;
++}
++
++}  // namespace
++
++void ed25519_public_key(const uint8_t seed[32], uint8_t pub[32]) {
++    uint8_t d[64];
++    gf p[4];
++    expand_seed(seed, d);
++    scalarbase(p, d);
++    pack_point(pub, p);
++}
++
++void ed25519_sign(uint8_t sig[64], const uint8_t* msg, size_t len, const uint8_t seed[32], const uint8_t pub[32]) {
++    uint8_t d[64], r[64], h[64];
++    expand_seed(seed, d);
++    {
++        Sha512 s;  // r = H(prefix || M)
++        s.update(d + 32, 32);
++        s.update(msg, len);
++        s.final(r);
++    }
++    reduce(r);
++    {
++        gf p[4];
++        scalarbase(p, r);
++        pack_point(sig, p);  // R
++    }
++    {
++        Sha512 s;  // h = H(R || A || M)
++        s.update(sig, 32);
++        s.update(pub, 32);
++        s.update(msg, len);
++        s.final(h);
++    }
++    reduce(h);
++    i64 x[64];
++    for (int i = 0; i < 64; i++) x[i] = 0;
++    for (int i = 0; i < 32; i++) x[i] = r[i];
++    for (int i = 0; i < 32; i++)
++        for (int j = 0; j < 32; j++) x[i + j] += h[i] * (i64)d[j];
++    modL(sig + 32, x);  // S = r + h * a mod L
++}
++
++}  // namespace mesh_crypto
+diff --git a/firmware/application/mesh_crypto.hpp b/firmware/application/mesh_crypto.hpp
+new file mode 100644
+index 0000000..daf9971
+--- /dev/null
++++ b/firmware/application/mesh_crypto.hpp
+@@ -0,0 +1,65 @@
++/*
++ * Small crypto for the MeshCore app: SHA-256, HMAC-SHA256, AES-128-ECB, SHA-512 and Ed25519
++ * signing (TweetNaCl's field arithmetic). Built into the firmware rather than the external app:
++ * an app and its baseband image share the 40 KB m4_code region.
++ *
++ * This file is part of PortaPack.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ */
++
++#ifndef __MESH_CRYPTO_H__
++#define __MESH_CRYPTO_H__
++
++#include <cstddef>
++#include <cstdint>
++
++namespace mesh_crypto {
++
++class Sha256 {
++   public:
++    Sha256();
++    void update(const uint8_t* d, size_t len);
++    void final(uint8_t out[32]);
++
++   private:
++    uint32_t h_[8];
++    uint8_t blk_[64];
++    uint32_t n_{0};
++    uint64_t total_{0};
++    void block();
++};
++
++void sha256(const uint8_t* d, size_t len, uint8_t out[32]);
++// key up to 64 bytes
++void hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* msg, size_t len, uint8_t out[32]);
++
++// whole 16-byte blocks of data, in place
++void aes128_ecb_encrypt(const uint8_t key[16], uint8_t* data, size_t len);
++void aes128_ecb_decrypt(const uint8_t key[16], uint8_t* data, size_t len);
++
++class Sha512 {
++   public:
++    Sha512();
++    void update(const uint8_t* d, size_t len);
++    void final(uint8_t out[64]);
++
++   private:
++    uint64_t h_[8];
++    uint8_t blk_[128];
++    uint32_t n_{0};
++    uint64_t total_{0};
++    void block();
++};
++
++// Ed25519 (RFC 8032) from a 32-byte seed. Slow on the M0 (one scalar multiplication each, about
++// a second) and ~3.5 KB of stack: call from a thread of its own.
++void ed25519_public_key(const uint8_t seed[32], uint8_t pub[32]);
++void ed25519_sign(uint8_t sig[64], const uint8_t* msg, size_t len, const uint8_t seed[32], const uint8_t pub[32]);
++
++}  // namespace mesh_crypto
++
++#endif /*__MESH_CRYPTO_H__*/
+diff --git a/firmware/application/meshcore.cpp b/firmware/application/meshcore.cpp
+new file mode 100644
+index 0000000..12bdc81
+--- /dev/null
++++ b/firmware/application/meshcore.cpp
+@@ -0,0 +1,359 @@
++/*
++ * MeshCore packet parsing and building (group channels, adverts).
++ *
++ * Packet: header (route 2 bits, type 4 bits, version 2 bits), [4 transport bytes],
++ * path length (hops 6 bits, hash size-1 2 bits), path, payload.
++ * Group text (type 5): channel hash (1), MAC (2: HMAC-SHA256(key || 16 zero bytes, ciphertext)),
++ * ciphertext (AES-128-ECB): timestamp (4, LE), flags (1), "name: text".
++ * Advert (type 4): public key (32), timestamp (4, LE), Ed25519 signature (64) of
++ * key || timestamp || app data, app data: flags, [lat, lon], [f1], [f2], [name].
++ * The crypto (SHA-256, HMAC, AES, Ed25519) is in mesh_crypto.hpp. Also the LoRa encoder.
++ *
++ * This file is part of PortaPack.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ */
++
++#include "meshcore.hpp"
++#include "mesh_crypto.hpp"
++
++#include <cstring>
++
++namespace meshcore {
++
++namespace {
++
++void mac2(const uint8_t key[16], const uint8_t* ct, size_t len, uint8_t out[2]) {
++    uint8_t digest[32];
++    mesh_crypto::hmac_sha256(key, 16, ct, len, digest);  // = key || 16 zero bytes
++    out[0] = digest[0];
++    out[1] = digest[1];
++}
++
++// Appends UTF-8 text as ASCII (accents dropped, other characters skipped)
++void ascii(const uint8_t* s, int len, char* out, int size) {
++    int o = 0;
++    for (int i = 0; i < len && s[i] && o < size - 1; i++) {
++        uint8_t c = s[i];
++        if (c < 0x80) {
++            if (c >= 32) out[o++] = c;
++        } else if (c == 0xC3 && i + 1 < len) {
++            static const char map[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
++            uint8_t d = s[++i];
++            if (d >= 0x80 && d < 0xC0) out[o++] = map[d - 0x80];
++        } else if (c >= 0xC0) {
++            // skip the continuation bytes of other characters (emoji...)
++            while (i + 1 < len && (s[i + 1] & 0xC0) == 0x80) i++;
++        }
++    }
++    while (o > 0 && out[o - 1] == ' ') o--;
++    out[o] = 0;
++}
++
++uint32_t fnv1a(uint32_t h, const uint8_t* d, int len) {
++    for (int i = 0; i < len; i++) h = (h ^ d[i]) * 16777619u;
++    return h;
++}
++
++}  // namespace
++
++void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
++    mesh_crypto::sha256(data, len, out);
++}
++
++void channel_set_key(Channel& ch) {
++    uint8_t h[32];
++    sha256(ch.key, 16, h);
++    ch.hash = h[0];
++}
++
++void channel_from_name(const char* name, Channel& ch) {
++    uint8_t h[32];
++    sha256((const uint8_t*)name, strlen(name), h);
++    memcpy(ch.key, h, 16);
++    int i = 0;
++    for (; name[i] && i < (int)sizeof(ch.name) - 1; i++) ch.name[i] = name[i];
++    ch.name[i] = 0;
++    channel_set_key(ch);
++}
++
++bool meshcore_parse(const uint8_t* pkt, int len, const Channel* chans, int nchans, MeshPacket& out, char* text, int size) {
++    out = MeshPacket{};
++    text[0] = 0;
++    if (len < 2) return false;
++    const int route = pkt[0] & 3;
++    out.type = (pkt[0] >> 2) & 15;
++    int i = 1 + ((route == 0 || route == 3) ? 4 : 0);  // transport codes
++    if (i >= len) return false;
++    out.hops = pkt[i] & 63;
++    i += 1 + out.hops * ((pkt[i] >> 6) + 1);
++    if (i > len) return false;
++    const uint8_t* p = pkt + i;
++    const int plen = len - i;
++    // the same for every copy of the packet (repeaters only add to the path)
++    const uint8_t t = out.type;
++    out.id = fnv1a(fnv1a(2166136261u, &t, 1), p, plen);
++
++    if (out.type == 5 && plen >= 3 + 16 && (plen - 3) % 16 == 0) {
++        for (int c = 0; c < nchans; c++) {
++            const Channel& ch = chans[c];
++            uint8_t mac[2];
++            if (ch.hash != p[0]) continue;
++            mac2(ch.key, p + 3, plen - 3, mac);
++            if (mac[0] != p[1] || mac[1] != p[2]) continue;
++            uint8_t pt[192];
++            int n = plen - 3 > (int)sizeof(pt) ? (int)sizeof(pt) : plen - 3;
++            memcpy(pt, p + 3, n);
++            mesh_crypto::aes128_ecb_decrypt(ch.key, pt, n);
++            out.channel = c;
++            out.ts = pt[0] | pt[1] << 8 | pt[2] << 16 | (uint32_t)pt[3] << 24;
++            ascii(pt + 5, n - 5, text, size);
++            return true;
++        }
++    } else if (out.type == 4 && plen >= 101) {
++        // advert: public key (32), timestamp (4), signature (64), app data: flags, [lat, lon], [f1], [f2], name
++        const int flags = p[100];
++        int o = 101;
++        if (flags & 0x10) o += 8;
++        if (flags & 0x20) o += 2;
++        if (flags & 0x40) o += 2;
++        out.advert_flags = flags;
++        if ((flags & 0x80) && o < plen) ascii(p + o, plen - o, text, size);
++        return true;
++    }
++    return false;
++}
++
++int meshcore_group_text(const Channel& ch, uint32_t ts, const char* name, const char* msg, uint8_t* out, int max) {
++    // plaintext built in place after the 5 header bytes, then encrypted there
++    uint8_t* pt = out + 5;
++    const int room = max - 5;
++    if (room < 32) return 0;
++    int n = 0;
++    for (int k = 0; k < 4; k++) pt[n++] = ts >> (8 * k);
++    pt[n++] = 0;  // plain text, first attempt
++    const int limit = 5 + MESHCORE_MAX_TEXT < room - 16 ? 5 + MESHCORE_MAX_TEXT : room - 16;
++    for (const char* s = name; *s && n < limit - 2; s++) pt[n++] = *s;
++    pt[n++] = ':';
++    pt[n++] = ' ';
++    for (const char* s = msg; *s && n < limit; s++) pt[n++] = *s;
++    while (n % 16) pt[n++] = 0;
++    mesh_crypto::aes128_ecb_encrypt(ch.key, pt, n);
++    out[0] = (5 << 2) | 1;  // group text, flood route, version 1
++    out[1] = 0;             // no path yet
++    out[2] = ch.hash;
++    mac2(ch.key, pt, n, out + 3);
++    return 5 + n;
++}
++
++int meshcore_advert_data(const char* name, uint8_t* out) {
++    int n = 0;
++    out[n++] = 0x80 | 1;  // name present, chat node (companion)
++    for (const char* s = name; *s && n < MESHCORE_ADVERT_DATA; s++) out[n++] = *s;
++    return n;
++}
++
++int meshcore_advert_packet(const uint8_t pub[32], uint32_t ts, const uint8_t sig[64], const uint8_t* data, int dlen, uint8_t* out, int max) {
++    if (2 + 100 + dlen > max) return 0;
++    out[0] = (4 << 2) | 1;  // advert, flood route, version 1
++    out[1] = 0;             // no path yet
++    memcpy(out + 2, pub, 32);
++    for (int k = 0; k < 4; k++) out[34 + k] = ts >> (8 * k);
++    memcpy(out + 38, sig, 64);
++    memcpy(out + 102, data, dlen);
++    return 102 + dlen;
++}
++
++// ---------------------------------------------------------------- LoRa encoder
++// Explicit header, CRC on, LDRO off (SF7/SF8 at BW 62.5 kHz). The inverse of lora::Receiver:
++// whitening, header with its checksum, Hamming (4/5 .. 4/8), diagonal interleaving with the
++// reduced-rate first block (SF-2 bits, CR 4/8), inverse Gray mapping and the +1 shift.
++namespace {
++
++// payload nibbles (low first, whitened), then the 4 CRC nibbles, then zeros
++struct Nibbles {
++    const uint8_t* p;
++    int len;
++    uint16_t crc;
++    int pos{0};
++    uint8_t lfsr{0xFF};
++    uint8_t cur{0};
++    uint8_t next() {
++        const int byte = pos >> 1;
++        const bool high = pos & 1;
++        pos++;
++        if (byte < len) {
++            if (!high) {
++                cur = p[byte] ^ lfsr;
++                const uint8_t fb = ((lfsr >> 7) ^ (lfsr >> 5) ^ (lfsr >> 4) ^ (lfsr >> 3)) & 1;
++                lfsr = (uint8_t)((lfsr << 1) | fb);
++                return cur & 0x0F;
++            }
++            return cur >> 4;
++        }
++        const int k = pos - 1 - 2 * len;  // 0..3
++        if (k < 4) return (crc >> (4 * k)) & 0x0F;
++        return 0;
++    }
++};
++
++uint16_t crc16(const uint8_t* d, int len) {
++    uint16_t crc = 0;
++    for (int i = 0; i + 2 < len; i++) {
++        crc ^= d[i] << 8;
++        for (int b = 0; b < 8; b++) crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
++    }
++    return crc ^ d[len - 1] ^ (d[len - 2] << 8);
++}
++
++void header(int len, int cr, uint8_t* n) {
++    n[0] = len >> 4;
++    n[1] = len & 0x0F;
++    n[2] = (cr << 1) | 1;  // CRC on
++    auto b = [&](int i, int k) { return (n[i] >> k) & 1; };
++    const int c4 = b(0, 3) ^ b(0, 2) ^ b(0, 1) ^ b(0, 0);
++    const int c3 = b(0, 3) ^ b(1, 3) ^ b(1, 2) ^ b(1, 1) ^ b(2, 0);
++    const int c2 = b(0, 2) ^ b(1, 3) ^ b(1, 0) ^ b(2, 3) ^ b(2, 1);
++    const int c1 = b(0, 1) ^ b(1, 2) ^ b(1, 0) ^ b(2, 2) ^ b(2, 1) ^ b(2, 0);
++    const int c0 = b(0, 0) ^ b(1, 1) ^ b(2, 3) ^ b(2, 2) ^ b(2, 1) ^ b(2, 0);
++    n[3] = c4;
++    n[4] = (c3 << 3) | (c2 << 2) | (c1 << 1) | c0;
++}
++
++// codeword bits, data LSB first then parities: d0 d1 d2 d3 p0 .. p(cr-1)
++uint8_t codeword(uint8_t v, int cr, int i) {
++    const uint8_t d0 = v & 1, d1 = v >> 1 & 1, d2 = v >> 2 & 1, d3 = v >> 3 & 1;
++    if (i < 4) return (v >> i) & 1;
++    if (cr == 1) return d0 ^ d1 ^ d2 ^ d3;
++    const uint8_t p[4] = {(uint8_t)(d0 ^ d1 ^ d2), (uint8_t)(d1 ^ d2 ^ d3), (uint8_t)(d0 ^ d1 ^ d3), (uint8_t)(d0 ^ d2 ^ d3)};
++    return p[i - 4];
++}
++
++// sf_app nibbles -> (4 + cr) symbols
++int block(const uint8_t* nib, int sf_app, int cr, bool reduced, int sf, int n, uint8_t* out, int o) {
++    const int cw_len = 4 + cr;
++    for (int i = 0; i < cw_len; i++) {
++        int v = 0, parity = 0;
++        for (int j = 0; j < sf_app; j++) {
++            const int r = ((i - j - 1) % sf_app + sf_app) % sf_app;
++            const int bit = codeword(nib[r], cr, i);
++            v = (v << 1) | bit;
++            parity ^= bit;
++        }
++        if (reduced) v = (v << 2) | (parity << 1);
++        int g = v;  // inverse Gray
++        for (int j = 1; j < sf; j++) g ^= v >> j;
++        out[o++] = (uint8_t)((g + 1) & (n - 1));
++    }
++    return o;
++}
++
++}  // namespace
++
++int lora_encode(const uint8_t* payload, int len, int sf, int cr, uint8_t* out, int max_out) {
++    if (len < 2 || len > 255 || sf < 7 || sf > 8 || cr < 1 || cr > 4) return 0;
++    const int total = 2 * (len + 2);  // payload and CRC nibbles
++    const int blocks = (total - (sf - 7) + sf - 1) / sf;
++    const int nsym = 8 + blocks * (4 + cr);
++    if (nsym > max_out) return 0;
++
++    Nibbles src{payload, len, crc16(payload, len)};
++    const int n = 1 << sf;
++    uint8_t nib[8];
++    int o = 0;
++
++    // first block: 5 header nibbles + (sf - 7) payload nibbles, CR 4/8, SF-2 bits per symbol
++    header(len, cr, nib);
++    for (int i = 5; i < sf - 2; i++) nib[i] = src.next();
++    o = block(nib, sf - 2, 4, true, sf, n, out, o);
++    for (int b = 0; b < blocks; b++) {
++        for (int i = 0; i < sf; i++) nib[i] = src.next();
++        o = block(nib, sf, cr, false, sf, n, out, o);
++    }
++    return o;
++}
++
++uint32_t lora_airtime_ms(int nsym, int sf, int preamble) {
++    // (preamble + 4.25 + nsym) symbols of 2^sf chips at 62.5 kchip/s
++    return (uint32_t)(((preamble * 4 + 17 + nsym * 4) << sf) / 250);
++}
++
++int meshcore_relay(const uint8_t* pkt, int len, const uint8_t self[3], uint32_t rnd, uint8_t* out, uint32_t& delay_ms) {
++    if (len < 2 || len > MESHCORE_MAX_PACKET) return 0;
++    const uint8_t hdr = pkt[0];
++    const int route = hdr & 3, type = (hdr >> 2) & 15;
++    if (hdr >> 6) return 0;  // payload version 1 only
++    const int at = route == 0 || route == 3 ? 5 : 1;  // path_len (after the transport codes)
++    if (at >= len) return 0;
++    const uint8_t pl = pkt[at];
++    const int size = (pl >> 6) + 1, count = pl & 63;
++    const int path = at + 1, payload = path + count * size;
++    if (size == 4 || count * size > 64 || payload >= len) return 0;
++
++    int n;
++    int factor;  // delay: random 0 .. 5 x airtime x factor/10 (tx_delay_factor 0.5, direct 0.3)
++    if (route >= 2) {
++        // direct: only as the next hop (trace and multipart packets work differently; zero-hop
++        // control packets are for neighbours only)
++        if (!count || memcmp(pkt + path, self, size) != 0 || type == 9 || type == 10 || (type == 11 && (pkt[payload] & 0x80)))
++            return 0;
++        memcpy(out, pkt, path);
++        out[at] = pl - 1;
++        memcpy(out + path, pkt + path + size, len - path - size);
++        n = len - size;
++        factor = 3;
++    } else {
++        // flood (route 1; route 0 carries region codes, which need a region list); 63 hops at
++        // most: the count has 6 bits
++        if (route == 0 || type > 8 || count >= (type == 4 ? 8 : 63) || payload + size > 64 + path || len + size > MESHCORE_MAX_PACKET)
++            return 0;
++        memcpy(out, pkt, payload);
++        memcpy(out + payload, self, size);
++        out[at] = pl + 1;
++        memcpy(out + payload + size, pkt + payload, len - payload);
++        n = len + size;
++        factor = 5;
++    }
++    // airtime of n bytes at SF7, CR 4/5
++    const uint32_t air = lora_airtime_ms(8 + (2 * (n + 2) + 6) / 7 * 5, 7, 16);
++    delay_ms = rnd % (air * factor / 2 + 1);  // 5 x air x factor / 10
++    return n;
++}
++
++bool SeenIds::first(uint32_t id) {
++    for (int i = 0; i < N; i++)
++        if (ids[i] == id) return false;
++    ids[next] = id;
++    next = (next + 1) % N;
++    return true;
++}
++
++bool OutQueue::push(const uint8_t* pkt, int len, uint32_t id, uint32_t due) {
++    if (len < 1 || len > MESHCORE_MAX_PACKET) return false;
++    for (auto& it : items)
++        if (!it.len) {
++            it.len = len;
++            it.id = id;
++            it.due = due;
++            memcpy(it.data, pkt, len);
++            return true;
++        }
++    return false;  // full: the packet is dropped
++}
++
++int OutQueue::pop(uint32_t now, uint8_t* out, uint32_t& id) {
++    Item* best = nullptr;
++    for (auto& it : items)
++        if (it.len && (int32_t)(now - it.due) >= 0 && (!best || (int32_t)(it.due - best->due) < 0)) best = &it;
++    if (!best) return 0;
++    const int len = best->len;
++    memcpy(out, best->data, len);
++    id = best->id;
++    best->len = 0;
++    return len;
++}
++
++}  // namespace meshcore
+diff --git a/firmware/application/meshcore.hpp b/firmware/application/meshcore.hpp
+new file mode 100644
+index 0000000..18e6e8b
+--- /dev/null
++++ b/firmware/application/meshcore.hpp
+@@ -0,0 +1,98 @@
++/*
++ * MeshCore packet parsing and building: group channels (AES-128-ECB, HMAC-SHA256) and adverts (Ed25519).
++ *
++ * Built into the firmware (not the external app): an app and its baseband image share the 40 KB
++ * m4_code region.
++ *
++ * This file is part of PortaPack.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ */
++
++#ifndef __MESHCORE_PROTO_H__
++#define __MESHCORE_PROTO_H__
++
++#include <cstddef>
++#include <cstdint>
++
++namespace meshcore {
++
++struct Channel {
++    char name[17];
++    uint8_t key[16];
++    uint8_t hash;
++};
++
++// "name: text" of a group message, as MeshCore limits it (MAX_TEXT_LEN)
++constexpr int MESHCORE_MAX_TEXT = 160;
++
++struct MeshPacket {
++    uint8_t type{0xFF};      // payload type: 4 advert, 5 group text, ...
++    uint8_t hops{0};         // path length
++    int8_t channel{-1};      // group text: index of the channel that decrypted it
++    uint8_t advert_flags{0};
++    uint32_t ts{0};          // group text: sender's clock (Unix time)
++    uint32_t id{0};          // hash of type + payload: the same for every repeat of a packet
++};
++
++void sha256(const uint8_t* data, size_t len, uint8_t out[32]);
++void channel_from_name(const char* name, Channel& ch);  // "#name": key = SHA-256(name)[0..15]
++void channel_set_key(Channel& ch);                      // computes ch.hash from ch.key
++
++// Parses a MeshCore packet. text: group text "name: message" or an advert's node name (ASCII).
++// Returns true for a decrypted group text or an advert.
++bool meshcore_parse(const uint8_t* pkt, int len, const Channel* chans, int nchans, MeshPacket& out, char* text, int size);
++
++// Builds a group text packet (flood, no path) for "name: msg" into out; returns its length (0 on error).
++int meshcore_group_text(const Channel& ch, uint32_t ts, const char* name, const char* msg, uint8_t* out, int max);
++
++// Adverts (announcing this node). The signature covers pub || ts (LE) || app data.
++constexpr int MESHCORE_ADVERT_DATA = 32;  // app data limit (MAX_ADVERT_DATA_SIZE)
++// app data of a chat node: flags (chat, name) then the name; out: MESHCORE_ADVERT_DATA bytes
++int meshcore_advert_data(const char* name, uint8_t* out);
++// flood advert packet; returns its length (0 if it doesn't fit)
++int meshcore_advert_packet(const uint8_t pub[32], uint32_t ts, const uint8_t sig[64], const uint8_t* data, int dlen, uint8_t* out, int max);
++
++// Relay (repeater) rules, as MeshCore's simple_repeater with its defaults: flood packets of the
++// routed types get this node's hash added to the path (hop limit 64, adverts 8); direct packets
++// are passed on when this node is the next hop, which leaves the path. Not forwarded: region-scoped
++// floods (transport codes; no regions here), trace / multipart / unknown types.
++// self: the first 3 bytes of our public key. rnd: a random number for the delay.
++// Returns the packet to send (in out, MESHCORE_MAX_PACKET bytes) and its delay, or 0: don't.
++constexpr int MESHCORE_MAX_PACKET = 255;
++int meshcore_relay(const uint8_t* pkt, int len, const uint8_t self[3], uint32_t rnd, uint8_t* out, uint32_t& delay_ms);
++
++// Packets heard (and sent) lately, by MeshPacket::id: each one is shown and relayed once.
++struct SeenIds {
++    static constexpr int N = 48;
++    uint32_t ids[N]{};
++    int next{0};
++    bool first(uint32_t id);  // true the first time; remembers it
++};
++
++// Packets waiting for the radio: own messages (due at once) and relays (after their delay).
++struct OutQueue {
++    static constexpr int N = 4;
++    struct Item {
++        uint8_t len{0};  // 0: free
++        uint32_t id{0};
++        uint32_t due{0};  // ms (chTimeNow)
++        uint8_t data[MESHCORE_MAX_PACKET]{};
++    } items[N]{};
++    bool push(const uint8_t* pkt, int len, uint32_t id, uint32_t due);
++    // the packet due first, if due by now: copied to out, removed; returns its length (0: none)
++    int pop(uint32_t now, uint8_t* out, uint32_t& id);
++};
++
++// LoRa explicit-header packet with CRC -> chirp symbols for lora::TxRequest (SF7/SF8, BW 62.5 kHz,
++// CR 1..4 = 4/5..4/8). Returns the number of symbols (0 if they don't fit in max_out).
++int lora_encode(const uint8_t* payload, int len, int sf, int cr, uint8_t* out, int max_out);
++// time on air in ms, preamble and sync word included
++uint32_t lora_airtime_ms(int nsym, int sf, int preamble);
++
++}  // namespace meshcore
++
++#endif
+diff --git a/firmware/baseband/lora_core.hpp b/firmware/baseband/lora_core.hpp
+index 2b9cec1..b3c7315 100644
+--- a/firmware/baseband/lora_core.hpp
++++ b/firmware/baseband/lora_core.hpp
+@@ -28,6 +28,9 @@
+ 
+ namespace lora {
+ 
++// Size: one copy of the hot dechirp / FFT (noinline), and the once-per-packet steps compiled
++// for size, so the image and the app fit the 40 KB m4_code region together.
++
+ constexpr int OS = 2;      // samples per chip
+ constexpr int MAX_SF = 8;  // RAM budget of the M4 (SF7 / SF8)
+ constexpr int MAX_N = 1 << MAX_SF;
+@@ -68,7 +71,7 @@ class Receiver {
+    public:
+     using Callback = void (*)(const Packet&, void* ctx);
+ 
+-    void configure(int sf, uint8_t sync_word, Callback cb, void* ctx) {
++    __attribute__((noinline, optimize("Os"))) void configure(int sf, uint8_t sync_word, Callback cb, void* ctx) {
+         sf_ = sf < 7 ? 7 : (sf > MAX_SF ? MAX_SF : sf);
+         n_ = 1 << sf_;
+         l_ = n_ * OS;
+@@ -186,7 +189,7 @@ class Receiver {
+         return a > b ? a + 0.40f * b : b + 0.40f * a;
+     }
+ 
+-    void fft() {
++    __attribute__((noinline)) void fft() {
+         // iterative radix-2, in place on buf_
+         for (int i = 1, j = 0; i < l_; i++) {
+             int bit = l_ >> 1;
+@@ -207,7 +210,7 @@ class Receiver {
+ 
+     // Dechirps the window at absolute position pos (down=true: against a downchirp, for upchirps),
+     // removes cfo (bins), FFT, folds into mag_. Returns the peak bin with fractional offset.
+-    float dechirp(uint32_t pos, bool down, float cfo, float* quality) {
++    __attribute__((noinline)) float dechirp(uint32_t pos, bool down, float cfo, float* quality) {
+         float is, ic;
+         sincos_fast(-2.0f * 3.14159265f * cfo / (n_ * OS), is, ic);
+         std::complex<float> rot{1, 0}, inc{ic, is};
+@@ -320,7 +323,7 @@ class Receiver {
+     }
+ 
+     // b_up = f + tau, b_down = f - tau (bins, mod n): f = CFO, tau = timing (chips)
+-    void sync(float b_up, float b_down) {
++    __attribute__((noinline, optimize("Os"))) void sync(float b_up, float b_down) {
+         float f = wrap((b_up + b_down) / 2, n_);
+         float tau = (b_up - b_down) / 2;
+         if (fabsf(f) > n_ / 4) {  // other solution of the N/2 ambiguity
+@@ -350,7 +353,7 @@ class Receiver {
+     static uint16_t gray(uint16_t x) { return x ^ (x >> 1); }
+ 
+     // nearest valid codeword (data bits LSB first, then parities)
+-    static uint8_t hamming(const uint8_t* w, int cr) {
++    __attribute__((noinline, optimize("Os"))) static uint8_t hamming(const uint8_t* w, int cr) {
+         int best = 0, bestd = 99;
+         for (int v = 0; v < 16; v++) {
+             uint8_t d0 = v & 1, d1 = v >> 1 & 1, d2 = v >> 2 & 1, d3 = v >> 3 & 1;
+@@ -372,7 +375,7 @@ class Receiver {
+     }
+ 
+     // deinterleave cw_len symbols of sf_app bits into sf_app nibbles
+-    void deinterleave(const uint16_t* s, int sf_app, int cw_len, int cr, uint8_t* out) {
++    __attribute__((noinline, optimize("Os"))) void deinterleave(const uint16_t* s, int sf_app, int cw_len, int cr, uint8_t* out) {
+         uint8_t w[12][8];
+         for (int i = 0; i < cw_len; i++)
+             for (int j = 0; j < sf_app; j++)
+@@ -380,7 +383,7 @@ class Receiver {
+         for (int r = 0; r < sf_app; r++) out[r] = hamming(w[r], cr);
+     }
+ 
+-    static bool header_ok(const uint8_t* n) {
++    __attribute__((noinline, optimize("Os"))) static bool header_ok(const uint8_t* n) {
+         auto b = [&](int i, int k) { return (n[i] >> k) & 1; };
+         int c4 = b(0, 3) ^ b(0, 2) ^ b(0, 1) ^ b(0, 0);
+         int c3 = b(0, 3) ^ b(1, 3) ^ b(1, 2) ^ b(1, 1) ^ b(2, 0);
+@@ -447,7 +450,7 @@ class Receiver {
+         if (have_nibbles_ >= total_nibbles_) finish();
+     }
+ 
+-    void finish() {
++    __attribute__((noinline, optimize("Os"))) void finish() {
+         // bytes (low nibble first), dewhitening of the payload
+         uint8_t r = 0xFF;
+         int len = pkt_.length;
+diff --git a/firmware/baseband/lora_mod.hpp b/firmware/baseband/lora_mod.hpp
+new file mode 100644
+index 0000000..3328548
+--- /dev/null
++++ b/firmware/baseband/lora_mod.hpp
+@@ -0,0 +1,109 @@
++/*
++ * LoRa chirp modulator (TX side of the MeshCore app).
++ *
++ * 32 samples per chip: 2 MS/s for BW 62.5 kHz. The signal is generated fs/4 (500 kHz) above
++ * the tuned LO frequency, so the LO leakage and the I/Q image stay out of the LoRa channel.
++ * Frame: preamble upchirps, 2 sync word upchirps, 2.25 downchirps, then the data symbols
++ * (already Gray-decoded and shifted by the encoder). Frequencies are 32-bit phase increments
++ * per sample (2^32 = fs): BW = 2^27, fs/4 = 2^30, chirp slope 2^(22 - SF) per sample.
++ *
++ * This file is part of PortaPack.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ */
++
++#ifndef __LORA_MOD_H__
++#define __LORA_MOD_H__
++
++#include <cstdint>
++
++#include "sine_table_int8.hpp"
++
++namespace lora {
++
++class Modulator {
++   public:
++    static constexpr int OSR = 32;                  // samples per chip
++    static constexpr int32_t SPAN = 1 << 27;        // BW
++    static constexpr int32_t HALF = 1 << 26;        // BW / 2
++    static constexpr uint32_t OFFSET = 1u << 30;    // fs / 4
++    static constexpr uint32_t QUARTER = 1u << 30;   // 90 degrees of phase
++
++    void start(int sf, int preamble, uint8_t sync_word, const volatile uint8_t* sym, int nsym) {
++        sf_ = sf;
++        preamble_ = preamble;
++        sync_word_ = sync_word;
++        sym_ = sym;
++        nsym_ = nsym;
++        step_ = 1 << (22 - sf);
++        k_ = 0;
++        done_ = false;
++        begin_symbol();
++    }
++
++    bool done() const { return done_; }
++
++    // One output sample; zeros once the frame is over.
++    void sample(int8_t& re, int8_t& im) {
++        if (done_) {
++            re = 0;
++            im = 0;
++            return;
++        }
++        phase_ += (uint32_t)inc_ + OFFSET;
++        re = sine_table_i8[(phase_ + QUARTER) >> 24];
++        im = sine_table_i8[phase_ >> 24];
++        if (down_) {
++            inc_ -= step_;
++            if (inc_ < -HALF) inc_ += SPAN;
++        } else {
++            inc_ += step_;
++            if (inc_ >= HALF) inc_ -= SPAN;
++        }
++        if (--left_ == 0) {
++            k_++;
++            begin_symbol();
++        }
++    }
++
++   private:
++    int sf_{7}, preamble_{16}, nsym_{0};
++    uint8_t sync_word_{0x12};
++    const volatile uint8_t* sym_{nullptr};
++    int32_t step_{0};
++    int k_{0};  // symbol index in the frame
++    int left_{0};
++    bool down_{false};
++    bool done_{true};
++    uint32_t phase_{0};
++    int32_t inc_{0};
++
++    void begin_symbol() {
++        const int p = preamble_;
++        const int len = (1 << sf_) * OSR;
++        int s = 0;
++        down_ = false;
++        left_ = len;
++        if (k_ < p) {
++            s = 0;
++        } else if (k_ < p + 2) {
++            s = (k_ == p ? sync_word_ >> 4 : sync_word_ & 0x0F) << 3;
++        } else if (k_ < p + 5) {
++            down_ = true;
++            if (k_ == p + 4) left_ = len / 4;
++        } else if (k_ < p + 5 + nsym_) {
++            s = sym_[k_ - p - 5];
++        } else {
++            done_ = true;
++            return;
++        }
++        inc_ = down_ ? HALF : -HALF + s * (SPAN >> sf_);
++    }
++};
++
++}  // namespace lora
++
++#endif /*__LORA_MOD_H__*/
+diff --git a/firmware/baseband/proc_lora.cpp b/firmware/baseband/proc_lora.cpp
+index 94a924d..fab8e4f 100644
+--- a/firmware/baseband/proc_lora.cpp
++++ b/firmware/baseband/proc_lora.cpp
+@@ -35,12 +35,20 @@ constexpr std::array<int16_t, 64> taps_lora_channel{{-1, 5, 13, 13, -8, -40, -53
+ constexpr float quality_at_snr[36] = {2.7f, 2.9f, 3.1f, 3.5f, 3.9f, 4.3f, 4.8f, 5.4f, 5.9f, 6.6f, 7.3f, 8.2f,
+                                       9.1f, 10.1f, 11.2f, 12.4f, 13.7f, 15.1f, 16.6f, 18.2f, 20.0f, 21.8f, 23.7f, 25.6f,
+                                       27.9f, 29.9f, 31.9f, 34.1f, 36.2f, 38.2f, 40.3f, 41.8f, 44.3f, 45.3f, 47.9f, 48.1f};
+-
++// Same at SF7 (host simulation of lora::Receiver with band-limited noise, 25 packets per point;
++// below -4 dB, where SF7 packets no longer decode, the SF8 table shifted by the measured 3.2 dB).
++constexpr float quality_at_snr_sf7[36] = {2.1f, 2.3f, 2.5f, 2.7f, 2.9f, 3.1f, 3.4f, 3.8f, 4.2f, 4.7f, 5.3f, 5.8f,
++                                          6.5f, 7.2f, 7.9f, 8.8f, 9.6f, 10.6f, 11.6f, 12.7f, 13.8f, 15.0f, 16.2f, 17.3f,
++                                          18.6f, 19.8f, 21.1f, 22.5f, 23.6f, 24.7f, 25.6f, 26.7f, 27.8f, 28.6f, 29.4f, 30.1f};
++
++// Spreading factor. US/Canada MeshCore preset: 910.525 MHz, BW 62.5 kHz, SF7 (EU/UK narrow is SF8).
++constexpr int LORA_SF = 7;
+ int8_t snr_from_quality(float q) {
+-    if (q <= quality_at_snr[0]) return -15;
++    const float* t = LORA_SF == 7 ? quality_at_snr_sf7 : quality_at_snr;
++    if (q <= t[0]) return -15;
+     for (int i = 1; i < 36; i++)
+-        if (q < quality_at_snr[i]) {
+-            const float f = (q - quality_at_snr[i - 1]) / (quality_at_snr[i] - quality_at_snr[i - 1]);
++        if (q < t[i]) {
++            const float f = (q - t[i - 1]) / (t[i] - t[i - 1]);
+             return (int8_t)lroundf(i - 15 - 1 + f);
+         }
+     return 21;  // saturated: > 20 dB
+@@ -50,8 +58,7 @@ int8_t snr_from_quality(float q) {
+ LoraProcessor::LoraProcessor() {
+     decim_0.configure(taps_lora_decim_0);
+     channel_filter.configure(taps_lora_channel, 2);
+-    rx.configure(8, 0x12, on_packet, this);
+-    channel_spectrum.set_decimation_factor(1);
++    rx.configure(LORA_SF, 0x12, on_packet, this);
+     worker.start();
+     baseband_thread.start();
+ }
+@@ -86,6 +93,15 @@ void LoraWorker::run() {
+ }
+ 
+ void LoraProcessor::execute(const buffer_c8_t& buffer) {
++    {
++        // receiver noise into bb_data (see lora_tx_request.hpp), 4 bytes per buffer
++        uint32_t x = noise_;
++        for (size_t i = 0; i < 32 && i < buffer.count; i++)
++            x = ((x << 5) | (x >> 27)) ^ (uint8_t)buffer.p[i].real() ^ ((uint32_t)(uint8_t)buffer.p[i].imag() << 16);
++        noise_ = x;
++        uint8_t* pool = shared_memory.bb_data.data + lora::NOISE_OFFSET + 4 * (noise_index_++ % (lora::NOISE_BYTES / 4));
++        for (int i = 0; i < 4; i++) pool[i] ^= x >> (8 * i);
++    }
+     // Raw ADC level for the AGC: peak and number of clipped samples (|I| or |Q| >= 124).
+     // (one complex sample in 4 is enough for a level estimate: keeps this loop cheap)
+     const int8_t* raw = reinterpret_cast<const int8_t*>(buffer.p);
+@@ -116,15 +132,6 @@ void LoraProcessor::execute(const buffer_c8_t& buffer) {
+         level += std::abs(channel_out.p[i].real()) + std::abs(channel_out.p[i].imag());
+     level = level * 4 / (channel_out.count ? channel_out.count : 1);
+     agc_clip_history = (agc_clip_history << 1) | ((clipped && level > 2000) ? 1 : 0);
+-    spectrum_samples += channel_out.count;
+-    if (!spectrum_capture_active && spectrum_samples >= spectrum_interval_samples) {
+-        spectrum_samples -= spectrum_interval_samples;
+-        spectrum_capture_active = channel_spectrum.start_capture(2);  // (minimum 2) -> 62.5 kHz span
+-    }
+-    // marks at the edges of the 62.5 kHz LoRa channel
+-    if (spectrum_capture_active && channel_spectrum.feed(channel_out, -31250, 31250, 3000))
+-        spectrum_capture_active = false;
+-
+     if (rx.push(channel_out.p, channel_out.count)) worker.signal();
+ 
+     // Overload = sustained in-channel clipping (12 of the last 16 ms), as during a strong packet.
+@@ -165,23 +172,44 @@ void LoraProcessor::work() {
+ void LoraProcessor::on_packet(const lora::Packet& p, void*) {
+     LoraPacketMessage msg;
+     msg.length = p.length;
+-    msg.sf = 8;
++    msg.sf = LORA_SF;
+     msg.cr = p.cr;
+     msg.has_crc = p.has_crc;
+     msg.crc_ok = p.crc_ok;
+     msg.snr_db = snr_from_quality(p.q_mean);
+-    msg.cfo_hz = (int16_t)(p.cfo_bins * (62500.0f / 256.0f));  // 1 bin = BW / 2^SF
++    msg.cfo_hz = (int16_t)(p.cfo_bins * (62500.0f / (1 << LORA_SF)));  // 1 bin = BW / 2^SF
+     memcpy(msg.data, p.data, p.length);
+     shared_memory.application_queue.push(msg);
+ }
+ 
+-void LoraProcessor::on_message(const Message* const message) {
+-    if (message->id == Message::ID::UpdateSpectrum || message->id == Message::ID::SpectrumStreamingConfig)
+-        channel_spectrum.on_message(message);
++void LoraTxProcessor::execute(const buffer_c8_t& buffer) {
++    auto& req = *reinterpret_cast<lora::TxRequest*>(shared_memory.bb_data.data);
++    if (!started && req.go) {
++        const int nsym = req.nsym > lora::TxRequest::MAX_SYMBOLS ? lora::TxRequest::MAX_SYMBOLS : req.nsym;
++        mod.start(req.sf == 8 ? 8 : 7, req.preamble, req.sync_word, req.sym, nsym);
++        started = true;
++    }
++    for (size_t i = 0; i < buffer.count; i++) {
++        int8_t re = 0, im = 0;
++        if (started) mod.sample(re, im);
++        buffer.p[i] = {re, im};
++    }
++    if (started && !finished && mod.done()) {
++        finished = true;
++        done_message.done = true;
++        shared_memory.application_queue.push(done_message);
++    }
+ }
+ 
+ int main() {
+-    EventDispatcher event_dispatcher{std::make_unique<LoraProcessor>()};
+-    event_dispatcher.run();
++    // the app leaves a TxRequest in bb_data to transmit, and clears it to receive
++    const auto& req = *reinterpret_cast<const lora::TxRequest*>(shared_memory.bb_data.data);
++    if (req.magic == lora::TxRequest::MAGIC) {
++        EventDispatcher event_dispatcher{std::make_unique<LoraTxProcessor>()};
++        event_dispatcher.run();
++    } else {
++        EventDispatcher event_dispatcher{std::make_unique<LoraProcessor>()};
++        event_dispatcher.run();
++    }
+     return 0;
+ }
+diff --git a/firmware/baseband/proc_lora.hpp b/firmware/baseband/proc_lora.hpp
+index 3e6d318..02f6fec 100644
+--- a/firmware/baseband/proc_lora.hpp
++++ b/firmware/baseband/proc_lora.hpp
+@@ -1,5 +1,6 @@
+ /*
+- * LoRa RX baseband (BW 62.5 kHz, SF8, explicit header) for the "MeshCore RX" external app.
++ * LoRa baseband (BW 62.5 kHz, SF7 US preset, explicit header) for the "MeshCore" external app.
++ * Receives, or transmits one packet when started with a lora::TxRequest in bb_data.
+  *
+  * 2 MS/s c8 -> FIR + fs/4 shift, /8 -> 250 kS/s -> channel filter /2 -> 125 kS/s (2 samples/chip)
+  * -> sample ring (DMA thread) -> lora::Receiver state machine (worker thread).
+@@ -19,10 +20,11 @@
+ #include "baseband_thread.hpp"
+ #include "rssi_thread.hpp"
+ #include "dsp_decimate.hpp"
+-#include "filtered_spectrum_collector.hpp"
+ #include "message.hpp"
+ 
+ #include "lora_core.hpp"
++#include "lora_mod.hpp"
++#include "lora_tx_request.hpp"
+ #include "thread_base.hpp"
+ 
+ #include <atomic>
+@@ -54,7 +56,6 @@ class LoraProcessor : public BasebandProcessor {
+    public:
+     LoraProcessor();
+     void execute(const buffer_c8_t& buffer) override;
+-    void on_message(const Message* const message) override;
+ 
+    private:
+     static constexpr size_t baseband_fs = 2000000;
+@@ -67,16 +68,12 @@ class LoraProcessor : public BasebandProcessor {
+ 
+     lora::Receiver rx{};
+ 
+-    // channel waterfall: 256-point spectrum of the 62.5 kHz LoRa channel (125 kS/s / 2), 30 per second
+-    static constexpr size_t channel_fs = 125000;
+-    static constexpr size_t spectrum_interval_samples = channel_fs / 30;
+-    FilteredSpectrumCollector channel_spectrum{};
+-    size_t spectrum_samples{0};
+-    bool spectrum_capture_active{false};
+     uint32_t agc_clipped{0}, agc_buffers{0}, agc_holdoff{0}, agc_loud{0};
+     uint16_t agc_clip_history{0};
+     bool was_busy{false};  // one bit per 1 ms DMA buffer: ADC clipped in it
+     int agc_peak{0};
++    uint32_t noise_{0};
++    uint32_t noise_index_{0};
+ 
+     static void on_packet(const lora::Packet& p, void* ctx);
+     void work();  // worker thread body (one wake-up)
+@@ -88,4 +85,20 @@ class LoraProcessor : public BasebandProcessor {
+     RSSIThread rssi_thread{};
+ };
+ 
++// Transmit side, the same image started with a lora::TxRequest in bb_data: waits for `go`, sends
++// the frame (2 MS/s, 500 kHz above the LO), then reports TXProgressMessage{done} and sends zeros.
++class LoraTxProcessor : public BasebandProcessor {
++   public:
++    void execute(const buffer_c8_t& buffer) override;
++
++   private:
++    static constexpr size_t baseband_fs = 2000000;
++    lora::Modulator mod{};
++    bool started{false};
++    bool finished{false};
++    TXProgressMessage done_message{};
++
++    BasebandThread baseband_thread{baseband_fs, this, baseband::Direction::Transmit};
++};
++
+ #endif
+diff --git a/firmware/common/lora_tx_request.hpp b/firmware/common/lora_tx_request.hpp
+new file mode 100644
+index 0000000..dbf6ab5
+--- /dev/null
++++ b/firmware/common/lora_tx_request.hpp
+@@ -0,0 +1,47 @@
++/*
++ * LoRa transmit request for the MeshCore app.
++ *
++ * The app (M0) leaves it at the start of shared_memory.bb_data and (re)starts the LoRa baseband
++ * image, which then transmits instead of receiving. The image sends nothing until the app sets
++ * `go` (once the transmitter has settled), then reports TXProgressMessage{done} at the end.
++ * The app clears `magic` before starting the image to receive again.
++ *
++ * This file is part of PortaPack.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2, or (at your option)
++ * any later version.
++ */
++
++#ifndef __LORA_TX_REQUEST_H__
++#define __LORA_TX_REQUEST_H__
++
++#include <cstdint>
++
++namespace lora {
++
++struct TxRequest {
++    static constexpr uint32_t MAGIC = 0x3158544c;  // "LTX1"
++    static constexpr int MAX_SYMBOLS = 496;
++
++    uint32_t magic;
++    volatile uint8_t go;
++    uint8_t sf;         // 7 or 8 (BW 62.5 kHz)
++    uint8_t preamble;   // upchirps before the sync word
++    uint8_t sync_word;  // 0x12: private networks (MeshCore)
++    uint16_t nsym;      // header + payload symbols, as chirp start values (0 .. 2^sf - 1)
++    uint16_t reserved;
++    uint8_t sym[MAX_SYMBOLS];
++};
++
++static_assert(sizeof(TxRequest) <= 512, "TxRequest must fit in shared_memory.bb_data");
++
++// While receiving, the image stirs receiver noise (the low bits of the raw samples) into these
++// bytes of bb_data: randomness for the app's identity key. Unused while a TxRequest is there.
++constexpr int NOISE_OFFSET = 448;
++constexpr int NOISE_BYTES = 32;
++
++}  // namespace lora
++
++#endif /*__LORA_TX_REQUEST_H__*/
